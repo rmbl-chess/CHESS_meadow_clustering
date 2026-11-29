@@ -98,6 +98,11 @@ data/cache/
 !data/derived/punch_list.csv
 !data/derived/class_taxon_lists.csv
 !data/derived/temporal_gating_calibration.csv
+# Year-effect v2 point lists (code/joint/26) -> Hub spectra extraction
+!data/derived/year_effect_v2/
+data/derived/year_effect_v2/*
+!data/derived/year_effect_v2/year_effect_v2_points.csv
+!data/derived/year_effect_v2/reextract_v1_points.csv
 !data/derived/*_change_summary.csv
 !data/derived/*_change_by_meltband.csv
 !data/derived/class_codes.csv
