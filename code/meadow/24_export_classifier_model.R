@@ -21,14 +21,19 @@ spec_meta <- readRDS("data/derived/spectral_features.rds")
 pca       <- spec_meta$pca
 keep_wl   <- spec_meta$keep_wl   # nm, length 348
 
-stopifnot(length(keep_wl) == nrow(pca$rotation),
+stopifnot(all(grepl("^rfl_band_\\d+$", rownames(pca$rotation))),
+          length(keep_wl) == nrow(pca$rotation),
           length(pca$center) == length(keep_wl))
 
 n_pc <- 20
 
 # --- 1. PCA model: loadings + center per retained band -----------------------
+# band_number (1-based position in the 426-band AOP grid) is the join key for
+# Python: keep_wl is rounded to 4 significant digits above 1000 nm (1005 ->
+# 1000), so nearest-wavelength matching duplicates bands there.
 pca_df <- tibble::tibble(
   band_idx       = seq_along(keep_wl),
+  band_number    = as.integer(sub("^rfl_band_", "", rownames(pca$rotation))),
   wavelength_nm  = keep_wl,
   center         = as.numeric(pca$center)
 )

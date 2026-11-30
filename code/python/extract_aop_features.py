@@ -221,6 +221,33 @@ def flush_checkpoint(
     os.replace(tmp, output)
 
 
+
+def resolve_kept_bands(pca_df: pd.DataFrame, wls_full: np.ndarray) -> np.ndarray:
+    """AOP-store band indices of the PCA's retained bands.
+
+    Uses the exported band_number (1-based position in the 426-band grid).
+    The exported wavelength_nm is rounded to 4 significant digits above
+    1000 nm (1005 -> 1000), so nearest-wavelength matching silently
+    duplicated 112 of 348 bands there; it is only a fallback for old exports
+    and refuses to run if it would duplicate a band.
+    """
+    kept_wls = pca_df["wavelength_nm"].to_numpy(dtype=float)
+    if "band_number" in pca_df.columns:
+        idx = pca_df["band_number"].to_numpy(dtype=int) - 1
+        if idx.min() < 0 or idx.max() >= len(wls_full):
+            raise RuntimeError(f"band_number out of range for a {len(wls_full)}-band cube")
+    else:
+        idx = np.array([int(np.argmin(np.abs(wls_full - w))) for w in kept_wls])
+    if len(np.unique(idx)) != len(idx):
+        raise RuntimeError("PCA bands map to duplicate AOP-store bands; re-export "
+                           "aop_classifier_pca.csv with band_number "
+                           "(code/meadow/24_export_classifier_model.R)")
+    drift = float(np.max(np.abs(wls_full[idx] - kept_wls)))
+    if drift > 6:   # rounding (<=5 nm) + 2018 sensor drift (~2 nm)
+        raise RuntimeError(f"band/wavelength mismatch: max drift {drift:.1f} nm")
+    return idx
+
+
 def run(args: argparse.Namespace) -> None:
     cfg_meta = json.loads(Path(args.meta).read_text())["preprocessing"]
     cfg = PreprocConfig(
@@ -278,11 +305,8 @@ def run(args: argparse.Namespace) -> None:
                         memory_limit=args.memory_limit)
         logger.info("Dask client: %s", client)
 
-    # Pre-compute the keep_band_idx once we open the first store. Match each
-    # training wavelength to the nearest AOP-store band by wavelength. The R
-    # training pipeline labeled bands as whole-nm centers (384, 389, ...) but
-    # the AOP store carries the NEON actual values (383.88, 388.89, ...).
-    # Matching by index ensures we pull the same physical band.
+    # keep_band_idx is resolved from the PCA export's band_number on the
+    # first store opened (see resolve_kept_bands).
     keep_band_idx: np.ndarray | None = None
 
     results: list[dict] = []
@@ -297,16 +321,10 @@ def run(args: argparse.Namespace) -> None:
             # Match each training wavelength to its nearest AOP-store band by
             # wavelength. Robust against label drift (R training rounded to
             # whole nm; AOP store carries true NEON centers).
-            keep_band_idx = np.array(
-                [int(np.argmin(np.abs(wls_full - w))) for w in kept_wls]
-            )
-            max_drift_nm = float(np.max(np.abs(wls_full[keep_band_idx] - kept_wls)))
-            logger.info(
-                "Matched %d training wavelengths to AOP-store bands (max drift %.2f nm)",
-                len(keep_band_idx), max_drift_nm,
-            )
-            if max_drift_nm > 3:
-                logger.warning("Some wavelength matches drift > 3 nm; check label compatibility.")
+            keep_band_idx = resolve_kept_bands(pca_df, wls_full)
+            # Narrow-band indices use the store's true band centres.
+            kept_wls = wls_full[keep_band_idx].astype(float)
+            logger.info("Kept %d PCA bands by band_number", len(keep_band_idx))
 
         ok = fail = 0
         t_dom = time.time()

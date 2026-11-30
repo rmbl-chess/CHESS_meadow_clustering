@@ -154,11 +154,30 @@ def open_aop_store(domain: str, year: int) -> xr.Dataset:
     return xr.open_zarr(repo.readonly_session(branch="main").store)
 
 
-def match_kept_bands(wls_full: np.ndarray, kept_wls: np.ndarray) -> np.ndarray:
-    """Match each training wavelength to its nearest AOP-store band index."""
-    return np.array(
-        [int(np.argmin(np.abs(wls_full - w))) for w in kept_wls]
-    )
+def resolve_kept_bands(pca_df: pd.DataFrame, wls_full: np.ndarray) -> np.ndarray:
+    """AOP-store band indices of the PCA's retained bands.
+
+    Uses the exported band_number (1-based position in the 426-band grid).
+    The exported wavelength_nm is rounded to 4 significant digits above
+    1000 nm (1005 -> 1000), so nearest-wavelength matching silently
+    duplicated 112 of 348 bands there; it is only a fallback for old exports
+    and refuses to run if it would duplicate a band.
+    """
+    kept_wls = pca_df["wavelength_nm"].to_numpy(dtype=float)
+    if "band_number" in pca_df.columns:
+        idx = pca_df["band_number"].to_numpy(dtype=int) - 1
+        if idx.min() < 0 or idx.max() >= len(wls_full):
+            raise RuntimeError(f"band_number out of range for a {len(wls_full)}-band cube")
+    else:
+        idx = np.array([int(np.argmin(np.abs(wls_full - w))) for w in kept_wls])
+    if len(np.unique(idx)) != len(idx):
+        raise RuntimeError("PCA bands map to duplicate AOP-store bands; re-export "
+                           "aop_classifier_pca.csv with band_number "
+                           "(code/meadow/24_export_classifier_model.R)")
+    drift = float(np.max(np.abs(wls_full[idx] - kept_wls)))
+    if drift > 6:   # rounding (<=5 nm) + 2018 sensor drift (~2 nm)
+        raise RuntimeError(f"band/wavelength mismatch: max drift {drift:.1f} nm")
+    return idx
 
 
 def list_tiles_s3(domains: list[str], year: int) -> pd.DataFrame:
@@ -394,11 +413,11 @@ def run(args: argparse.Namespace) -> None:
 
         if keep_band_idx is None:
             wls_full = ds.wavelength.values
-            keep_band_idx = match_kept_bands(wls_full, kept_wls)
-            max_drift = float(np.max(np.abs(wls_full[keep_band_idx] - kept_wls)))
+            keep_band_idx = resolve_kept_bands(pca_df, wls_full)
             logger.info(
-                "Matched %d training wavelengths (max drift %.2f nm)",
-                len(keep_band_idx), max_drift,
+                "Kept %d PCA bands by band_number (max |store - export| "
+                "wavelength %.2f nm)", len(keep_band_idx),
+                float(np.max(np.abs(wls_full[keep_band_idx] - kept_wls))),
             )
             if correction_delta is not None:
                 if correction_delta.shape[1] != len(wls_full):
