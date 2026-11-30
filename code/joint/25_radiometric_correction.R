@@ -16,11 +16,11 @@
 # on bare ground).
 #
 # Inputs:
-#   data/derived/year_effect_paired.rds   (24_acquisition_diagnostics.R)
-# Outputs:
-#   data/derived/radiometric_model.rds          (selected model, for step 3)
-#   data/derived/radiometric_cv.csv
-#   data/derived/radiometric_day_effects.csv    (per-band day effect spectra)
+#   data/derived/year_effect_v2/year_effect_paired.rds   (24_acquisition_diagnostics.R)
+# Outputs (data/derived/year_effect_v2/):
+#   radiometric_model.rds          (selected model, for step 3)
+#   radiometric_cv.csv
+#   radiometric_day_effects.csv    (per-band day effect spectra)
 #   docs/figures/radiometric_correction.pdf
 
 suppressPackageStartupMessages({
@@ -29,7 +29,8 @@ suppressPackageStartupMessages({
 })
 set.seed(42)
 
-P <- readRDS("data/derived/year_effect_paired.rds")
+v2_dir <- "data/derived/year_effect_v2"
+P <- readRDS(file.path(v2_dir, "year_effect_paired.rds"))
 d <- P$d; wls <- P$wls; gb <- P$good_band
 Y_all <- (P$m25 - P$m18)[, gb]
 wl <- wls$wavelength_nm[gb]
@@ -112,7 +113,7 @@ cv <- dplyr::bind_rows(
   cv)
 cat("\nSpatial-block CV (L2-normalized units, good bands):\n")
 print(as.data.frame(cv), digits = 4)
-readr::write_csv(cv, "data/derived/radiometric_cv.csv")
+readr::write_csv(cv, file.path(v2_dir, "radiometric_cv.csv"))
 
 # --- Final fit (all invariant targets) ------------------------------------
 fits <- purrr::map(forms, function(f) {
@@ -129,7 +130,7 @@ saveRDS(list(model = best, formula = forms[[best]], coef = fits[[best]],
              boundary_knots = BK,
              space = "L2-normalized reflectance difference, 2025 - 2018",
              n_invariant = sum(inv)),
-        "data/derived/radiometric_model.rds")
+        file.path(v2_dir, "radiometric_model.rds"))
 
 # Day-effect spectra from M1 (relative to each year's reference day).
 B1 <- fits$M1
@@ -141,7 +142,7 @@ day_eff <- tibble::as_tibble(t(B1[-1, , drop = FALSE]), .name_repair = "minimal"
                 # Δ = 2025 − 2018, so a 2018 day effect enters with sign −1:
                 # report as that day's own radiometric offset.
                 effect_on_year = ifelse(year == "2018", -effect, effect))
-readr::write_csv(day_eff, "data/derived/radiometric_day_effects.csv")
+readr::write_csv(day_eff, file.path(v2_dir, "radiometric_day_effects.csv"))
 
 # View-geometry effect spectra from M2 at ±12° backscatter, other terms fixed.
 geom_curve <- function(var) {

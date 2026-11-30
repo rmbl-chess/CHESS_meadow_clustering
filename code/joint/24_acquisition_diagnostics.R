@@ -10,20 +10,30 @@
 #   illum    local solar incidence cos(i), each year
 #   elev     elevation
 #   amount   mean NDVI (what the current correction keys on)
+#   cond     REGIONAL greenness condition: 500 m focal mean of the 30 m
+#            Δ peak LAI (HLS q95, 2025 − 2018) over vegetated cells
+#   local    local − regional Δ peak LAI (mostly real local change; a
+#            harmonization must NOT absorb this block)
 # then checks whether the change maps (23_class_change.R) line up with the
 # 2018/2025 stage mismatch.
 #
+# v2 (2026-11-30): runs on the v2 design (code/joint/26) + re-extracted v1
+# points. The calibration set (`use`) excludes purposes chosen FOR real change
+# (local_change, audit_*); those stay in the RDS for later checks.
+#
 # Inputs:
-#   data/derived/year_effect_spectra.parquet         (12 + python extractor)
-#   data/derived/year_effect_acq_covariates.csv      (extract_acquisition_covariates.py)
+#   data/derived/year_effect_v2/year_effect_v2_spectra.parquet   (Hub extractor)
+#   data/derived/year_effect_v2/spectra_acq_covariates.csv       (extract_acquisition_covariates.py)
+#   data/derived/year_effect_v2/cache_family_3m.tif              (26)
 #   data/derived/acq_covariates/CRBU_{2018,2025}_{acq,hls_stage}_30m.tif
 #   data/small_reference/year_effect_correction_2018_to_2025_by_ndvi.csv
 #   data/derived/{sagebrush,willow}_change_300m.tif
 #   R3D009 DEM, R5D013 slope, R5D006 aspect, R4D061 / R6D007 snow persistence (rSDP)
-# Outputs:
-#   data/derived/year_effect_paired_covariates.csv   (one row per paired point)
-#   data/derived/year_effect_variance_partition.csv
-#   data/derived/year_effect_flightday_summary.csv
+# Outputs (data/derived/year_effect_v2/):
+#   year_effect_paired_covariates.csv   (one row per paired point)
+#   year_effect_paired.rds              (-> 25)
+#   year_effect_variance_partition.csv
+#   year_effect_flightday_summary.csv
 #   docs/figures/acq_diagnostics_maps.png
 #   docs/figures/acq_diagnostics.pdf
 
@@ -41,9 +51,15 @@ domain     <- "CRBU"
 agl_m      <- 1000      # nominal NEON flying height above ground
 acq_dir    <- "data/derived/acq_covariates"
 min_line_frac <- 2 / 3  # 3x3 window mostly within one flight line
+v2_dir     <- "data/derived/year_effect_v2"
+regional_r <- 500       # m, as in 26
+calib_purposes <- c("fit", "invariant", "v1_reextract")
+families <- c(sagebrush = 1, dry_meadow = 2, mesic_meadow = 3,
+              wet_meadow = 4, riparian_shrub = 5, other_shrub = 6,
+              conifer = 7, deciduous_tree = 8, bare = 9)   # = 26
 
 # --- 1. Spectra: L2-normalize, pair, current correction -------------------
-spec <- nanoparquet::read_parquet("data/derived/year_effect_spectra.parquet")
+spec <- nanoparquet::read_parquet(file.path(v2_dir, "year_effect_v2_spectra.parquet"))
 wls  <- readr::read_csv("data/raw/ESS-DIVE-Spectra/wavelengths_2025.csv",
                         show_col_types = FALSE) |>
   dplyr::transmute(band_number = as.integer(band_number),
@@ -66,8 +82,8 @@ ids <- intersect(spec$point_id[i18], spec$point_id[i25])
 m18 <- l2[i18[match(ids, spec$point_id[i18])], ]
 m25 <- l2[i25[match(ids, spec$point_id[i25])], ]
 pts <- spec[i18[match(ids, spec$point_id[i18])],
-            c("point_id", "x_utm", "y_utm", "point_type", "doy_band",
-              "snow_free_doy", "ndvi_l2", "ndsi")] |>
+            c("point_id", "x_utm", "y_utm", "point_type", "purpose",
+              "stratum", "fold", "ndvi_l2", "ndsi")] |>
   dplyr::rename(ndvi18 = ndvi_l2, ndsi18 = ndsi) |>
   dplyr::mutate(ndvi25 = spec$ndvi_l2[i25[match(ids, spec$point_id[i25])]],
                 ndsi25 = spec$ndsi[i25[match(ids, spec$point_id[i25])]])
@@ -90,7 +106,7 @@ diff_raw <- m25 - m18
 diff_cor <- m25 - (m18 + delta_rows)
 
 # --- 2. Covariates ---------------------------------------------------------
-acq <- readr::read_csv("data/derived/year_effect_acq_covariates.csv",
+acq <- readr::read_csv(file.path(v2_dir, "spectra_acq_covariates.csv"),
                        show_col_types = FALSE)
 wide_cov <- acq |>
   dplyr::select(point_id, year, line_idx, line_frac, date, acq_doy,
@@ -98,7 +114,8 @@ wide_cov <- acq |>
                 sunlit_frac, solar_zenith, solar_azimuth,
                 hls_midGUP, hls_peakDOY, hls_days_since_gup,
                 hls_days_since_peak, hls_rel_lai_30m, hls_lai_acq_30m,
-                hls_LAIamp, hls_gup_fillmethod, hls_phenoSNR) |>
+                hls_LAIamp, hls_lai_q95, hls_gup_fillmethod,
+                hls_peak_fillmethod, hls_phenoSNR) |>
   tidyr::pivot_wider(names_from = year, values_from = -c(point_id, year),
                      names_glue = "{.value}_{year}")
 d <- pts |> dplyr::left_join(wide_cov, by = "point_id")
@@ -120,6 +137,22 @@ r6 <- rSDP::sdp_get_raster("R6D007")
 d$snow_2018 <- terra::extract(r6[[grep("2018", names(r6))]],
                               terra::project(xy, terra::crs(r6)), ID = FALSE)[[1]]
 cat("done\n")
+
+# 2025 lifeform family (3 m, as in 26) and the regional / local Δ peak LAI.
+fam_r <- terra::rast(file.path(v2_dir, "cache_family_3m.tif"))
+d$family_map <- names(families)[match(
+  terra::extract(fam_r, xy, ID = FALSE)[[1]], families)]
+s18 <- terra::rast(file.path(acq_dir, sprintf("%s_2018_hls_stage_30m.tif", domain)))
+s25 <- terra::rast(file.path(acq_dir, sprintf("%s_2025_hls_stage_30m.tif", domain)))
+dq <- s25[["lai_q95"]] - s18[["lai_q95"]]
+veg30 <- max(s18[["lai_q95"]], s25[["lai_q95"]]) > 0.3
+w <- terra::focalMat(dq, regional_r, "circle")
+w[w > 0] <- 1; w[w == 0] <- NA   # terra: NA (not 0) excludes a cell
+regional <- terra::focal(terra::mask(dq, veg30, maskvalues = c(0, NA)), w,
+                         "mean", na.rm = TRUE)
+d$dq_local    <- terra::extract(dq, xy, ID = FALSE)[[1]]
+d$regional_dq <- terra::extract(regional, xy, ID = FALSE)[[1]]
+d$dev_dq      <- d$dq_local - d$regional_dq
 
 # View geometry. CRBU lines are flown N-S and xtrack_m is the pixel's signed
 # easting offset from its line's track centre (+ = east of track), so the
@@ -156,12 +189,15 @@ d <- d |> dplyr::mutate(
   melt_band = cut(snow_clim, c(-Inf, 120, 145, Inf),
                   labels = c("early (<120)", "mid (120-145)", "late (>145)")),
   snow_any = pmax(ndsi18, ndsi25) > 0.4 & point_type == "non_vegetated",
-  use = sunlit_frac_2018 == 1 & sunlit_frac_2025 == 1 &
+  calib = purpose %in% calib_purposes,
+  qual = sunlit_frac_2018 == 1 & sunlit_frac_2025 == 1 &
         line_frac_2018 >= min_line_frac & line_frac_2025 >= min_line_frac &
         !snow_any &
         is.finite(hls_days_since_gup_2018) & is.finite(hls_days_since_gup_2025) &
         is.finite(bs_vza_2018) & is.finite(bs_vza_2025) &
-        is.finite(cosi_2018) & is.finite(cosi_2025)
+        is.finite(cosi_2018) & is.finite(cosi_2025) &
+        is.finite(regional_dq) & is.finite(dev_dq),
+  use = calib & qual
 )
 cat("\nScreening (paired points):\n")
 print(with(d, c(
@@ -169,13 +205,16 @@ print(with(d, c(
   shaded_either = sum(!(sunlit_frac_2018 == 1 & sunlit_frac_2025 == 1), na.rm = TRUE),
   line_edge = sum(!(line_frac_2018 >= min_line_frac & line_frac_2025 >= min_line_frac), na.rm = TRUE),
   snow = sum(snow_any, na.rm = TRUE),
-  used = sum(use, na.rm = TRUE))))
-d$use[is.na(d$use)] <- FALSE
+  passed_screen = sum(qual, na.rm = TRUE),
+  used_calibration = sum(use, na.rm = TRUE))))
+d$use[is.na(d$use)] <- FALSE; d$qual[is.na(d$qual)] <- FALSE
+cat("\nCalibration points by purpose x lifeform (2025 map):\n")
+print(with(d[d$use, ], table(family_map, purpose, useNA = "ifany")))
 
-readr::write_csv(d, "data/derived/year_effect_paired_covariates.csv")
+readr::write_csv(d, file.path(v2_dir, "year_effect_paired_covariates.csv"))
 saveRDS(list(d = d, m18 = m18, m25 = m25, delta_ndvi = delta_rows,
              wls = wls, good_band = good_band),
-        "data/derived/year_effect_paired.rds")
+        file.path(v2_dir, "year_effect_paired.rds"))
 
 # --- 3. Descriptives: flight days, stage mismatch -------------------------
 fd <- d |> dplyr::filter(!is.na(day_2018)) |>
@@ -185,7 +224,7 @@ fd <- d |> dplyr::filter(!is.na(day_2018)) |>
   dplyr::summarise(n = dplyr::n(), elev_mean = mean(elev, na.rm = TRUE),
                    snow_clim_mean = mean(snow_clim, na.rm = TRUE),
                    .groups = "drop")
-readr::write_csv(fd, "data/derived/year_effect_flightday_summary.csv")
+readr::write_csv(fd, file.path(v2_dir, "year_effect_flightday_summary.csv"))
 cat("\nFlight days x mean elevation of the points flown:\n")
 print(as.data.frame(fd))
 
@@ -203,6 +242,7 @@ print(as.data.frame(
                      rel18 = median(hls_rel_lai_30m_2018, na.rm = TRUE),
                      rel25 = median(hls_rel_lai_30m_2025, na.rm = TRUE),
                      snow_anom18 = median(snow_anom_2018, na.rm = TRUE),
+                     regional_dq = median(regional_dq, na.rm = TRUE),
                      .groups = "drop")), digits = 3)
 
 # --- 4. Variance partition of the difference spectra ----------------------
@@ -211,7 +251,9 @@ blocks <- list(
   radiom = "day_2018 + day_2025 + s(bs_vza_2018, k = 5) + s(bs_vza_2025, k = 5)",
   illum  = "s(cosi_2018, k = 5) + s(cosi_2025, k = 5)",
   elev   = "s(elev, k = 5)",
-  amount = "s(ndvi_avg, k = 5)"
+  amount = "s(ndvi_avg, k = 5)",
+  cond   = "s(regional_dq, k = 5)",
+  local  = "s(dev_dq, k = 5)"
 )
 
 partition <- function(diff, sel, label, n_pc = 8) {
@@ -249,7 +291,7 @@ for (pt in c("vegetated", "non_vegetated")) {
                                                  paste(pt, "ndvi_corrected"))
 }
 vp <- dplyr::bind_rows(vp)
-readr::write_csv(vp, "data/derived/year_effect_variance_partition.csv")
+readr::write_csv(vp, file.path(v2_dir, "year_effect_variance_partition.csv"))
 
 # Variance-weighted over the PCs kept (share of the PCs' total variance).
 vp_sum <- vp |>
@@ -279,6 +321,22 @@ mres <- dplyr::bind_rows(mean_by(diff_raw, "raw"),
                          mean_by(diff_cor, "NDVI-corrected")) |>
   dplyr::mutate(resid = ifelse(good_band[match(wavelength_nm, wls$wavelength_nm)],
                                resid, NA))
+
+# Mean corrected NIR-plateau residual (800-900 nm) by lifeform x regional
+# condition quartile: what an NDVI-binned correction leaves behind.
+nir <- which(wls$wavelength_nm >= 800 & wls$wavelength_nm <= 900)
+fam_cond <- d |> dplyr::mutate(
+  nir_raw = rowMeans(diff_raw[, nir]), nir_cor = rowMeans(diff_cor[, nir])) |>
+  dplyr::filter(use, point_type == "vegetated", !is.na(family_map)) |>
+  dplyr::mutate(cond_q = cut(regional_dq,
+                             quantile(regional_dq, 0:4 / 4, na.rm = TRUE),
+                             include.lowest = TRUE)) |>
+  dplyr::group_by(family_map, cond_q) |>
+  dplyr::summarise(n = dplyr::n(), nir_raw = mean(nir_raw),
+                   nir_cor = mean(nir_cor), .groups = "drop")
+readr::write_csv(fam_cond, file.path(v2_dir, "year_effect_nir_by_family_condition.csv"))
+cat("\nMean 2025-2018 NIR (800-900 nm, L2) residual by lifeform x regional ΔLAI quartile:\n")
+print(as.data.frame(fam_cond), digits = 3)
 
 # --- 5. Change maps vs stage mismatch -------------------------------------
 st18 <- terra::rast(file.path(acq_dir, sprintf("%s_2018_hls_stage_30m.tif", domain)))
@@ -357,6 +415,18 @@ print(ggplot(mres, aes(wavelength_nm, resid, colour = tercile)) +
         labs(y = "mean 2025 − 2018 (L2-normalized)",
              title = "Vegetated points: mean difference spectrum by stage mismatch") +
         theme_minimal(base_size = 10) + theme(legend.position = "top"))
+if (nrow(fam_cond)) {
+  print(ggplot(fam_cond, aes(cond_q, nir_cor, colour = family_map,
+                             group = family_map)) +
+          geom_hline(yintercept = 0, colour = "grey60") +
+          geom_line() + geom_point(aes(size = n)) +
+          labs(x = "regional Δ peak LAI quartile (2025 − 2018)",
+               y = "mean NIR residual after NDVI-bin correction",
+               colour = "lifeform",
+               title = "Does the corrected offset track regional greenness condition?") +
+          theme_minimal(base_size = 10) +
+          theme(axis.text.x = element_text(angle = 30, hjust = 1)))
+}
 print(ggplot(d |> dplyr::filter(use, point_type == "vegetated"),
              aes(hls_midGUP_2018, hls_midGUP_2025, colour = elev)) +
         geom_abline(colour = "grey50") + geom_point(size = 0.6, alpha = 0.6) +
