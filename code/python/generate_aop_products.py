@@ -36,7 +36,11 @@ Layout under --dest (s3://bucket/prefix or a local directory):
   tiles/<product>_<ver>/<D>/<Y>/<D>_<Y>_<product>_<E>_<N>.tif   staging tiles
   <product>_<ver>/product_metadata.json
   <product>_<ver>/<D>_<Y>_<product>_<ver>.tif   shared COG (mosaic_aop_products.py)
-Re-running skips tiles already staged (--overwrite to redo).
+Resuming: re-running the same command skips tiles already staged (uploads are
+atomic, and tiles with no valid pixels leave a zero-byte .empty marker), clears
+temp dirs a killed run left behind, and refuses to continue if the product
+definition (bands, scales, PCA basis) differs from the staged tiles'
+product_metadata.json. --overwrite regenerates everything.
 
 Hub usage (repo root; needs write access to the bucket, checked first):
   python code/python/generate_aop_products.py --year 2025 --domains CRBU \\
@@ -51,9 +55,11 @@ Required packages: icechunk xarray zarr numpy pandas rasterio boto3
 from __future__ import annotations
 
 import argparse
+import hashlib
 import datetime as dt
 import json
 import logging
+import multiprocessing as mp
 import os
 import shutil
 import subprocess
@@ -173,12 +179,25 @@ class Dest:
         else:
             out = self.root / rel
             out.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(local, out)
+            part = out.with_name(out.name + ".part")     # a killed copy never looks complete
+            shutil.copyfile(local, part)
+            os.replace(part, out)
+
+    def get_text(self, rel: str) -> str | None:
+        if not self.s3:
+            f = self.root / rel
+            return f.read_text() if f.exists() else None
+        try:
+            return self.client.get_object(Bucket=self.bucket,
+                                          Key=self.key(rel))["Body"].read().decode()
+        except self.client.exceptions.NoSuchKey:
+            return None
 
     def existing(self, rel_dir: str) -> set[str]:
         if not self.s3:
             d = self.root / rel_dir
-            return {p.name for p in d.glob("*.tif")} if d.exists() else set()
+            return ({p.name for p in d.iterdir() if p.name.endswith((".tif", EMPTY_SUFFIX))}
+                    if d.exists() else set())
         names = set()
         pag = self.client.get_paginator("list_objects_v2")
         for page in pag.paginate(Bucket=self.bucket, Prefix=self.key(rel_dir) + "/"):
@@ -265,6 +284,15 @@ def _init(state: dict) -> None:
 
 def tile_dir(spec: dict, domain: str, year: int) -> str:
     return f"tiles/{spec['dir']}/{domain}/{year}"
+
+
+EMPTY_SUFFIX = ".empty"   # zero-byte marker: tile has no valid pixels for this product
+
+
+def tile_done(d: dict, prod: str, E: int, N: int) -> bool:
+    n = tile_name(d, prod, E, N)
+    have = d["existing"].get(prod, set())
+    return n in have or n + EMPTY_SUFFIX in have
 
 
 def tile_name(d: dict, prod: str, E: int, N: int) -> str:
@@ -422,8 +450,7 @@ def process_tile(t: tuple[int, int]) -> tuple[str, bool, str]:
     d = _G
     t0 = time.time()
     label = f"{E}_{N}"
-    todo = [p for p in d["products"]
-            if d["overwrite"] or tile_name(d, p, E, N) not in d["existing"].get(p, set())]
+    todo = [p for p in d["products"] if d["overwrite"] or not tile_done(d, p, E, N)]
     if not todo:
         return label, True, "exists"
     tmp = Path(d["tmp_dir"]) / f"{d['domain']}_{d['year']}_{label}"
@@ -445,11 +472,15 @@ def process_tile(t: tuple[int, int]) -> tuple[str, bool, str]:
             arrs["qa"] = qa_layers(d, E, N)
         msgs = []
         for prod, a in arrs.items():
-            if not np.isfinite(a).any():
-                msgs.append(f"{prod}:empty")
-                continue
             spec = d["specs"][prod]
             f = tmp / tile_name(d, prod, E, N)
+            if not np.isfinite(a).any():                 # record it so a rerun skips it
+                m = f.with_name(f.name + EMPTY_SUFFIX)
+                m.touch()
+                d["dest"].put(m, f"{tile_dir(spec, d['domain'], d['year'])}/{m.name}",
+                              "text/plain")
+                msgs.append(f"{prod}:empty")
+                continue
             if spec["dtype"] == "int16":
                 data = np.stack([to_i16(a[i], s) for i, s in enumerate(spec["scales"])])
                 write_cog(f, data, E, N + TILE, spec["names"], "int16", I16_NODATA,
@@ -485,6 +516,8 @@ def product_specs(a, kept_bn, wl) -> dict:
                                           "(drop 1340-1450, 1800-1950, >2400 nm).",
                               pca_band_numbers=[int(x) for x in kept_bn],
                               pca_basis="data/derived/aop_classifier_pca.csv",
+                              pca_basis_sha1=hashlib.sha1(
+                                  Path(a.pca_model).read_bytes()).hexdigest(),
                               value="value = stored * scale; nodata -32768")),
         "indices": dict(dir=f"indices_{v}", dtype="int16", names=[x[0] for x in INDEX_DEFS],
                         scales=[x[3] for x in INDEX_DEFS],
@@ -510,6 +543,38 @@ def product_specs(a, kept_bn, wl) -> dict:
 
 
 # ---------------------------------------------------------------------------
+VOLATILE_META = ("code", "created")
+
+
+def check_resume_compatible(dest: Dest, specs: dict, a: argparse.Namespace) -> None:
+    """Refuse to mix tiles from a different product definition into one version.
+
+    Staged tiles are skipped by name, so a changed band list, scale or PCA
+    basis would otherwise resume into a silently inconsistent mosaic.
+    """
+    bad = []
+    for p in a.products:
+        old = dest.get_text(f"{specs[p]['dir']}/product_metadata.json")
+        if old is None:
+            continue
+        old = {k: v for k, v in json.loads(old).items() if k not in VOLATILE_META}
+        new = json.loads(json.dumps({k: v for k, v in specs[p]["meta"].items()
+                                     if k not in VOLATILE_META}))
+        if old == new:
+            continue
+        staged = [f"{dom} {y}" for dom in DTM_VERSION for y in sorted({2018, 2025, a.year})
+                  if dest.existing(tile_dir(specs[p], dom, y))]
+        if staged and not a.overwrite:
+            diff = sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k))
+            bad.append(f"{specs[p]['dir']} (changed: {', '.join(diff)}; "
+                       f"tiles staged for {', '.join(staged)})")
+    if bad:
+        raise SystemExit(
+            "Product definition differs from the staged tiles' product_metadata.json for: "
+            + "; ".join(bad) + ".\nBump --version for a new product, or delete those "
+            "staged tiles (or rerun each listed domain-year with --overwrite).")
+
+
 def run(a: argparse.Namespace) -> int:
     dest = Dest(a.dest)
     dest.check_write()
@@ -522,6 +587,7 @@ def run(a: argparse.Namespace) -> int:
     band_of = {nm: int(np.argmin(np.abs(wl - nm)))
                for x in INDEX_DEFS for nm in x[2]}
     specs = product_specs(a, kept + 1, wl)
+    check_resume_compatible(dest, specs, a)
     for p in a.products:
         f = tmp_dir / "product_metadata.json"
         f.write_text(json.dumps(specs[p]["meta"], indent=2))
@@ -558,6 +624,9 @@ def run(a: argparse.Namespace) -> int:
             else:
                 logger.warning("%s missing: QA days_since_gup / rel_lai / lai_q95 = NaN", st_path)
         existing = {p: dest.existing(tile_dir(specs[p], dom, a.year)) for p in a.products}
+        for stale in tmp_dir.glob(f"{dom}_{a.year}_*"):  # leftovers from a killed run
+            if stale.is_dir():
+                shutil.rmtree(stale, ignore_errors=True)
         state = dict(domain=dom, year=a.year, products=a.products, specs=specs,
                      kept=kept, loadings=pca[[f"PC{k:02d}" for k in range(1, N_PC + 1)]]
                      .to_numpy(np.float32), center=pca["center"].to_numpy(np.float32),
@@ -566,10 +635,20 @@ def run(a: argparse.Namespace) -> int:
                      glt_url=f"/vsicurl/{AOP_BASE}/glt/{dom}_{a.year}_mosaic_glt.tif",
                      shd_url=f"/vsicurl/{AOP_BASE}/shademasks/{dom}_{a.year}_mosaic_shade.tif",
                      dtm_url=DTM_URL.format(d=dom, v=DTM_VERSION[dom]))
-        logger.info("%s %d: %d tiles, products %s -> %s", dom, a.year, len(pairs),
+        n_all = len(pairs)
+        if not a.overwrite:
+            pairs = [t for t in pairs
+                     if not all(tile_done(state, p, *t) for p in a.products)]
+        logger.info("%s %d: %d tiles, %d already staged, %d to do; products %s -> %s",
+                    dom, a.year, n_all, n_all - len(pairs), len(pairs),
                     ",".join(a.products), a.dest)
+        if not pairs:
+            continue
         t0 = time.time(); n_ok = n_fail = 0
-        with ProcessPoolExecutor(a.workers, initializer=_init, initargs=(state,)) as ex:
+        # spawn, not Linux's default fork: the parent has already opened icechunk, and
+        # its tokio runtime does not survive fork (workers panic / hang at 0% CPU)
+        with ProcessPoolExecutor(a.workers, mp_context=mp.get_context("spawn"),
+                                 initializer=_init, initargs=(state,)) as ex:
             for k, (lab, ok, msg) in enumerate(ex.map(process_tile, pairs), 1):
                 n_ok += ok; n_fail += (not ok)
                 (logger.info if ok else logger.warning)("[%d/%d] %s %s %s", k, len(pairs), lab,
@@ -596,7 +675,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--tile-limit", type=int, default=None)
     p.add_argument("--tiles", nargs="*", default=None, help="E_N lower-left corners, e.g. 332000_4303000")
-    p.add_argument("--overwrite", action="store_true")
+    p.add_argument("--overwrite", action="store_true",
+                   help="regenerate tiles already staged (default: skip them, so an "
+                        "interrupted run resumes where it stopped)")
     p.add_argument("--log-level", default="INFO")
     return p
 

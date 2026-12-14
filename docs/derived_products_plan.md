@@ -64,6 +64,11 @@ python code/python/mosaic_aop_products.py --year 2018 --domains CRBU
 # 3. after checking the COGs: rerun step 2 with --delete-tiles (or delete tiles/ directly)
 ```
 
+- **Interruptions:** rerun the same command. Both scripts skip what is already uploaded:
+  - staged tiles, including `.empty` markers for tiles with no valid pixels
+  - finished COGs, or the remaining bands of an interrupted per-band assembly
+
+  The generator refuses to resume if the product definition (bands, scales or PCA basis) no longer matches the staged `product_metadata.json`; bump `--version` instead. `--overwrite` regenerates everything.
 - **Server:** Large (8 CPU / 32 GB). Each worker peaks at about 3 GB (500-row strips).
 - **Disk:**
   - Step 1 keeps only one tile per worker in `/tmp`.

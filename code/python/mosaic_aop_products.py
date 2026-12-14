@@ -118,13 +118,15 @@ def run(a: argparse.Namespace) -> int:
                 logger.warning("%s %s %d: no staged tiles under %s", prod, dom, a.year, rel)
                 continue
             stem = f"{dom}_{a.year}_{prod}_{a.version}"
-            done = listing(dest, pdir)
-            if not a.overwrite and any(n.startswith(stem) for n in done):
+            done = set() if a.overwrite else set(listing(dest, pdir))
+            if f"{stem}.tif" in done:
                 logger.info("%s exists at destination; skipping (--overwrite to redo)", stem)
                 continue
             need = 1.4 * sum(tiles.values())                # tiles + overviews + slack
             free = shutil.disk_usage(tmp).free
-            per_band = a.per_band == "yes" or (a.per_band == "auto" and need > 0.9 * free)
+            per_band = (a.per_band == "yes" or (a.per_band == "auto" and need > 0.9 * free)
+                        # an interrupted per-band run resumes with the bands not yet uploaded
+                        or any(n.startswith(f"{stem}_") for n in done))
             logger.info("%s: %d tiles, ~%.1f GB est., %.1f GB free -> %s", stem, len(tiles),
                         need / 1e9, free / 1e9, "per-band COGs" if per_band else "one COG")
             try:
@@ -133,6 +135,7 @@ def run(a: argparse.Namespace) -> int:
                 rs = OVERVIEW_RESAMPLING.get(prod, "AVERAGE")
                 jobs = ([(tmp / f"{stem}_{n}.tif", [i + 1]) for i, n in enumerate(names)]
                         if per_band else [(tmp / f"{stem}.tif", None)])
+                jobs = [j for j in jobs if j[0].name not in done]
                 for out, bands in jobs:
                     translate(vrt, out, rs, bands)
                     dest.put(out, f"{pdir}/{out.name}", "image/tiff")
@@ -140,6 +143,8 @@ def run(a: argparse.Namespace) -> int:
                     out.unlink()
                 if a.delete_tiles and dest.s3:
                     keys = [{"Key": dest.key(f"{rel}/{n}")} for n in tiles]
+                    keys += [{"Key": dest.key(f"{rel}/{n}")}            # .empty markers
+                             for n in dest.existing(rel) if n.endswith(".empty")]
                     for i in range(0, len(keys), 1000):
                         dest.client.delete_objects(Bucket=dest.bucket,
                                                    Delete={"Objects": keys[i:i + 1000]})
