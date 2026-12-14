@@ -14,13 +14,17 @@ Products (--products, any subset):
                quantization (~2e-5) is >10x below 1 m pixel noise (~3e-4).
                PCs are linear, so the 3x3 mean of 1 m PCs = the 3 m PC maps
                the classifier uses (generate_aop_pc_maps.py).
-  indices      on RAW reflectance at 1 m (nearest band): ndvi (860/660),
-               ndwi (860/1240), pri (531/570), red_edge_slope (750-700)/dλ,
-               cai, ndli, plus l2_norm (brightness over all 426 bands).
-               Normalized differences equal the classifier's L2 versions;
-               red_edge_slope / l2_norm and cai / l2_norm give the L2 ones.
+  indices      on RAW reflectance at 1 m (nearest band), shade NOT masked
+               (use qa sunlit): the 11 Hub-tutorial indices (ndvi, ndwi, pri,
+               ndgi, evi2, nirv, kndvi, arvi, evi, savi, ndli; same formulas
+               as 04_spectral_indices.ipynb) plus the classifier's
+               red_edge_slope (750-700)/dλ, cai and l2_norm (brightness over
+               all 426 bands). Normalized differences equal the classifier's
+               L2 versions; red_edge_slope / l2_norm and cai / l2_norm give
+               the L2 ones.
   uncertainty  median over the retained bands of reflectance_uncertainty /
-               reflectance (reflectance > 0.01). Second full-cube read.
+               reflectance (reflectance > 0.01). Reads the uncertainty cube
+               too, so roughly doubles the read time per tile.
   qa           per-pixel acquisition QA (no reflectance read): line_idx,
                sunlit (mosaic shade mask), acq_doy (line start, UTC day
                fraction), solar_zenith / solar_azimuth (line start, tile
@@ -36,11 +40,10 @@ Re-running skips tiles already staged (--overwrite to redo).
 
 Hub usage (repo root; needs write access to the bucket, checked first):
   python code/python/generate_aop_products.py --year 2025 --domains CRBU \\
-      --products pca indices qa --workers 4
+      --workers 4
   python code/python/generate_aop_products.py --year 2025 --domains CRBU --tile-limit 2 \\
       --dest /tmp/aop_test          # local dry run, no S3
-  python code/python/mosaic_aop_products.py --year 2025 --domains CRBU \
-      --products pca indices qa     # assemble the shared COGs
+  python code/python/mosaic_aop_products.py --year 2025 --domains CRBU   # assemble the COGs
 
 Required packages: icechunk xarray zarr numpy pandas rasterio boto3
 """
@@ -86,16 +89,39 @@ DTM_URL = ("/vsicurl/https://rmbl-chess-data.s3.us-east-2.amazonaws.com/AOP/lida
            "CHESS25_{d}_DTM_1m_{v}.tif")
 DTM_VERSION = {"CRBU": "v3", "ALMO": "v2", "UPTA": "v2"}
 
-# name, kind, nm (a, b[, c]), scale, units
+# name, kind, nm, scale, units. Order and formulas of the first 11 follow the
+# Analysis Hub tutorial 04_spectral_indices.ipynb, so the shared product and the
+# tutorial agree; red_edge_slope / cai / l2_norm are the classifier's extras.
 INDEX_DEFS = [
     ("ndvi", "nd", (860, 660), 1e-4, "unitless"),
     ("ndwi", "nd", (860, 1240), 1e-4, "unitless"),
     ("pri", "nd", (531, 570), 1e-4, "unitless"),
+    ("ndgi", "ndgi", (560, 660, 860), 1e-4, "unitless"),
+    ("evi2", "evi2", (860, 660), 1e-4, "unitless"),
+    ("nirv", "nirv", (860, 660), 1e-4, "reflectance"),
+    ("kndvi", "kndvi", (860, 660), 1e-4, "unitless"),
+    ("arvi", "arvi", (860, 660, 480), 1e-4, "unitless"),
+    ("evi", "evi", (860, 660, 480), 1e-4, "unitless"),
+    ("savi", "savi", (860, 660), 1e-4, "unitless"),
+    ("ndli", "ndli", (1754, 1680), 1e-4, "unitless"),
     ("red_edge_slope", "slope", (750, 700), 2e-6, "reflectance / nm"),
     ("cai", "cai", (2000, 2200, 2100), 2e-5, "reflectance"),
-    ("ndli", "ndli", (1754, 1680), 1e-4, "unitless"),
     ("l2_norm", "l2", (), 1e-3, "reflectance (L2 over 426 bands)"),
 ]
+INDEX_FORMULAS = {
+    "nd": "(a - b) / (a + b)",
+    "ndgi": "m = 2/3*R560 + 1/3*R860; (m - R660) / (m + R660)  (Yang et al. 2019)",
+    "evi2": "2.5 (NIR - Red) / (NIR + 2.4 Red + 1)",
+    "nirv": "NDVI * NIR",
+    "kndvi": "tanh(NDVI^2)",
+    "arvi": "(NIR - (2 Red - Blue)) / (NIR + (2 Red - Blue)), gamma = 1",
+    "evi": "2.5 (NIR - Red) / (NIR + 6 Red - 7.5 Blue + 1)",
+    "savi": "1.5 (NIR - Red) / (NIR + Red + 0.5)",
+    "ndli": "(log(1/R1754) - log(1/R1680)) / (log(1/R1754) + log(1/R1680))",
+    "slope": "(R750 - R700) / (wl750 - wl700)",
+    "cai": "0.5 (R2000 + R2200) - R2100",
+    "l2": "sqrt(sum R^2) over all bands",
+}
 QA_BANDS = [
     ("line_idx", "1-based index into <D>_<Y>_mosaic_glt.txt (see qa_lines CSV)"),
     ("sunlit", "1 sunlit, 0 shaded (NEON mosaic shade mask)"),
@@ -245,6 +271,40 @@ def tile_name(d: dict, prod: str, E: int, N: int) -> str:
     return f"{d['domain']}_{d['year']}_{prod}_{E}_{N}.tif"
 
 
+def index_value(kind: str, r: list[np.ndarray], nms: tuple, d: dict,
+                norm: np.ndarray) -> np.ndarray:
+    """One index from its input bands r (ordered as nms in INDEX_DEFS)."""
+    if kind == "nd":
+        return (r[0] - r[1]) / (r[0] + r[1])
+    if kind in ("evi2", "nirv", "kndvi", "savi", "arvi", "evi"):
+        nir, red = r[0], r[1]
+        if kind == "evi2":
+            return 2.5 * (nir - red) / (nir + 2.4 * red + 1.0)
+        if kind == "savi":
+            return 1.5 * (nir - red) / (nir + red + 0.5)
+        if kind == "nirv":
+            return (nir - red) / (nir + red) * nir
+        if kind == "kndvi":
+            return np.tanh(((nir - red) / (nir + red)) ** 2)
+        blue = r[2]
+        if kind == "arvi":
+            rb = 2 * red - blue
+            return (nir - rb) / (nir + rb)
+        return 2.5 * (nir - red) / (nir + 6.0 * red - 7.5 * blue + 1.0)
+    if kind == "ndgi":
+        alpha = (860 - 660) / (860 - 560)
+        m = alpha * r[0] + (1 - alpha) * r[2]
+        return (m - r[1]) / (m + r[1])
+    if kind == "ndli":
+        la, lb = np.log(1 / r[0]), np.log(1 / r[1])
+        return (la - lb) / (la + lb)
+    if kind == "slope":
+        return (r[0] - r[1]) / (d["wl"][d["band_of"][nms[0]]] - d["wl"][d["band_of"][nms[1]]])
+    if kind == "cai":
+        return 0.5 * (r[0] + r[1]) - r[2]
+    return norm
+
+
 def cube_products(d: dict, E: int, N: int) -> dict[str, np.ndarray]:
     """pca / indices / uncertainty arrays (bands, 1000, 1000) for one tile."""
     if "ds" not in d:
@@ -289,18 +349,7 @@ def cube_products(d: dict, E: int, N: int) -> dict[str, np.ndarray]:
             b = lambda nm: arr[d["band_of"][nm]]                  # noqa: E731
             with np.errstate(invalid="ignore", divide="ignore"):
                 for j, (name, kind, nms, _, _) in enumerate(INDEX_DEFS):
-                    if kind == "nd":
-                        v = (b(nms[0]) - b(nms[1])) / (b(nms[0]) + b(nms[1]))
-                    elif kind == "slope":
-                        v = (b(nms[0]) - b(nms[1])) / (d["wl"][d["band_of"][nms[0]]]
-                                                       - d["wl"][d["band_of"][nms[1]]])
-                    elif kind == "cai":
-                        v = 0.5 * (b(nms[0]) + b(nms[1])) - b(nms[2])
-                    elif kind == "ndli":
-                        la, lb = np.log(1 / b(nms[0])), np.log(1 / b(nms[1]))
-                        v = (la - lb) / (la + lb)
-                    else:
-                        v = norm
+                    v = index_value(kind, [b(nm) for nm in nms], nms, d, norm)
                     out["indices"][j][R2, C2] = np.where(valid, v, np.nan)
         if "uncertainty" in out:
             u = ds.reflectance_uncertainty.sel(northing=ys, easting=xs).transpose(
@@ -441,7 +490,7 @@ def product_specs(a, kept_bn, wl) -> dict:
                         scales=[x[3] for x in INDEX_DEFS],
                         meta=dict(description="Spectral indices on raw 1 m reflectance "
                                               "(nearest band to each nominal wavelength).",
-                                  bands={x[0]: dict(kind=x[1], nm=list(x[2]), scale=x[3], units=x[4])
+                                  bands={x[0]: dict(formula=INDEX_FORMULAS[x[1]], nm=list(x[2]), scale=x[3], units=x[4])
                                          for x in INDEX_DEFS},
                                   value="value = stored * scale; nodata -32768")),
         "uncertainty": dict(dir=f"uncertainty_{v}", dtype="int16", names=["rfl_unc_rel_median"],
@@ -536,7 +585,7 @@ def build_parser() -> argparse.ArgumentParser:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--year", type=int, default=2025)
     p.add_argument("--domains", nargs="+", default=["CRBU"])
-    p.add_argument("--products", nargs="+", default=["pca", "indices", "qa"],
+    p.add_argument("--products", nargs="+", default=["pca", "indices", "uncertainty", "qa"],
                    choices=["pca", "indices", "uncertainty", "qa"])
     p.add_argument("--dest", default="s3://rmbl-chess-data/AOP/spectrometer/derived",
                    help="s3://bucket/prefix or a local directory")

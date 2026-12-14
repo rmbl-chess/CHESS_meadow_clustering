@@ -17,8 +17,7 @@ overviews (AVERAGE; NEAREST for qa, whose line_idx / sunlit are
 categorical). Band names and scale/offset carry through from the tiles.
 
 Hub usage (repo root):
-  python code/python/mosaic_aop_products.py --year 2025 --domains CRBU \\
-      --products pca indices qa
+  python code/python/mosaic_aop_products.py --year 2025 --domains CRBU
   # add --delete-tiles once the COGs are checked
 
 Required: gdal_translate / gdalbuildvrt on PATH, boto3, rasterio
@@ -159,7 +158,7 @@ def build_parser() -> argparse.ArgumentParser:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--year", type=int, default=2025)
     p.add_argument("--domains", nargs="+", default=["CRBU"])
-    p.add_argument("--products", nargs="+", default=["pca", "indices", "qa"],
+    p.add_argument("--products", nargs="+", default=["pca", "indices", "uncertainty", "qa"],
                    choices=["pca", "indices", "uncertainty", "qa"])
     p.add_argument("--dest", default="s3://rmbl-chess-data/AOP/spectrometer/derived")
     p.add_argument("--version", default="v1")

@@ -14,9 +14,20 @@ and the CHESS25 lidar DTM/DSM/CHM (origin 316000 / 4327000).
 | Product | Bands | Storage | Notes |
 |---|---|---|---|
 | `pca_v1` | PC01–PC20 | Int16 × 1/16000 | Classifier PCA of the per-pixel L2-normalized spectrum on 348 bands (matched by `band_number`). \|PC\| ≤ 2 by construction, so nothing clips; quantization ~2e-5 vs 1 m noise ~3e-4. The 3×3 mean equals the classifier's 3 m PCs. |
-| `indices_v1` | ndvi, ndwi, pri, red_edge_slope, cai, ndli, l2_norm | Int16, per-band scale | Raw reflectance. Dividing red_edge_slope / cai by `l2_norm` gives the classifier's L2 versions; normalized differences are identical. |
+| `indices_v1` | ndvi, ndwi, pri, ndgi, evi2, nirv, kndvi, arvi, evi, savi, ndli, red_edge_slope, cai, l2_norm | Int16, per-band scale | Raw reflectance, shade not masked (see below). The first 11 use the formulas of the Analysis Hub tutorial `04_spectral_indices.ipynb`. The last 3 are the classifier's extras: dividing red_edge_slope / cai by `l2_norm` gives its L2 versions; normalized differences are identical. Formulas are in `product_metadata.json`. |
 | `qa_v1` | line_idx, sunlit, acq_doy, solar_zenith, solar_azimuth, slope, aspect, cos_i, days_since_gup, rel_lai, lai_q95 | Float32 | Slope, aspect and cos i come from the 1 m lidar DTM (Horn). HLS layers are 30 m nearest and need `{D}_{Y}_hls_stage_30m.tif`. A `*_qa_lines.csv` sidecar maps line_idx → flight line, date and UTC start. |
-| `uncertainty_v1` | rfl_unc_rel_median | Int16 × 1e-4 | Median over retained bands of NEON `reflectance_uncertainty / reflectance`. Optional: needs a second full-cube read. |
+| `uncertainty_v1` | rfl_unc_rel_median | Int16 × 1e-4 | Median over retained bands of NEON `reflectance_uncertainty / reflectance`. Reads the uncertainty cube as well, so tiles take roughly twice as long. |
+
+**ARVI** uses Kaufman & Tanré's RB = Red − γ(Blue − Red) = 2·Red − Blue (γ = 1).
+The tutorial had `red - γ*(red - blue)`, which reduces to Blue; it is fixed in
+`CHESS_Analysis_Hub` to match.
+
+**Shade is not masked** in any product (user decision 2026-12-14), so users choose
+their own threshold. Mask with `qa_v1` band `sunlit`, or the mosaic shade masks
+(1 = sunlit, 0 = shaded, same 1 m grid):
+`https://rmbl-chess-data.s3.us-east-2.amazonaws.com/AOP/spectrometer/shademasks/<D>_<Y>_mosaic_shade.tif`.
+Shade biases brightness-scaled indices (nirv, evi, evi2, savi) strongly downward
+over canopy; see tutorial 04, section 3. The user guide should link both.
 
 Every product folder carries a `product_metadata.json` (bands, scales, source,
 code commit, PCA band numbers). Scaled Int16 bands set GDAL scale/offset, so
@@ -43,21 +54,20 @@ and stop with a message if it fails.
 
 ```bash
 # 1. stage 1 km tiles (resumable; local tmp only one tile per worker)
+#    default --products: pca indices uncertainty qa
 python code/python/generate_aop_products.py --year 2025 --domains CRBU ALMO UPTA \
-    --products pca indices qa --workers 4
-python code/python/generate_aop_products.py --year 2018 --domains CRBU \
-    --products pca indices qa --workers 4
+    --workers 4
+python code/python/generate_aop_products.py --year 2018 --domains CRBU --workers 4
 # 2. assemble + upload the shared COGs (one at a time through --tmp-dir)
-python code/python/mosaic_aop_products.py --year 2025 --domains CRBU ALMO UPTA \
-    --products pca indices qa
-python code/python/mosaic_aop_products.py --year 2018 --domains CRBU --products pca indices qa
+python code/python/mosaic_aop_products.py --year 2025 --domains CRBU ALMO UPTA
+python code/python/mosaic_aop_products.py --year 2018 --domains CRBU
 # 3. after checking the COGs: rerun step 2 with --delete-tiles (or delete tiles/ directly)
 ```
 
 - **Server:** Large (8 CPU / 32 GB). Each worker peaks at about 3 GB (500-row strips).
 - **Disk:**
   - Step 1 keeps only one tile per worker in `/tmp`.
-  - Step 2 needs about 1.4× the product size free in `--tmp-dir`     (interior 1 km tiles: pca 28 MB, indices 12 MB, qa 14 MB; so CRBU 2025 at 525 tiles ≈ 15 / 6 / 7 GB staged, ~1.3× more with overviews; all four domain-years ≈ 95 GB staged, ~120 GB of shared COGs). It falls back to one COG per band when space is short. Point `--tmp-dir` at the node's scratch disk, not EFS home.
+  - Step 2 needs about 1.4× the product size free in `--tmp-dir`     (interior 1 km tiles: pca 28 MB and qa 14 MB measured; indices ~24 MB for 14 bands and uncertainty ~2 MB are estimates scaled from the 7-band test, to confirm with the first Hub tile. So CRBU 2025 at 525 tiles ≈ 15 / 13 / 1 / 7 GB staged, ~1.3× more with overviews; all four domain-years ≈ 120 GB staged, ~150 GB of shared COGs). It falls back to one COG per band when space is short. Point `--tmp-dir` at the node's scratch disk, not EFS home.
 - **ALMO / UPTA QA:** run `extract_acquisition_covariates.py` for those domains first, or their HLS QA bands stay NaN.
 
 ## Validated (one CRBU tile, 2025)
@@ -70,6 +80,7 @@ python code/python/mosaic_aop_products.py --year 2018 --domains CRBU --products 
 - PCA 1 m, averaged 3×3, vs the regenerated classifier 3 m mosaic: r = 1.000 for all 20 PCs, max |difference| 3e-5 (Int16 rounding).
 - Index ranges are plausible (NDVI 1–99%: 0.15–0.90).
 - Speed: 3.4 min per tile from outside AWS (pca + indices); expect it to be several times faster on the Hub (same region).
+- Not yet tested on real data: the 7 new index bands and `uncertainty` (two local attempts timed out reading S3). Formulas checked against the tutorial on synthetic reflectance. First Hub step: `--tile-limit 1 --dest /tmp/aop_test` and check ranges.
 - New 3 m mosaics (band fix) vs PCs of the extracted point spectra: 2025 r = 0.955–0.991 for every PC.
 
 ## Next
@@ -89,7 +100,7 @@ python code/python/mosaic_aop_products.py --year 2018 --domains CRBU --products 
 4. **Catalog / docs.**
    - Register the products in the SDP catalog, or as STAC items.
    - Document the CHESS25 lidar DTM/DSM/CHM, which are public but undocumented.
-   - Write a short user guide covering scaling and the PCA basis version.
+   - Write a short user guide covering scaling, the PCA basis version and shade masking (link the shade masks and tutorial 04).
 5. **Later candidates:** mixture fractions + residual (MESMA with the crown library),
    trait maps (with CHESS_trait_upscaling), spectral diversity, and
    year-invariant embeddings, all scored with `29_representation_benchmark.R`.
