@@ -180,6 +180,9 @@ def main() -> int:
     a = build_parser().parse_args()
     logging.basicConfig(level=a.log_level, format="%(asctime)s  %(levelname)-7s  %(message)s",
                         datefmt="%H:%M:%S")
+    # botocore at DEBUG logs signed requests, including temporary credentials
+    for noisy in ("botocore", "boto3", "s3transfer", "urllib3"):
+        logging.getLogger(noisy).setLevel(max(logging.INFO, logging.getLogger().level))
     return run(a)
 
 

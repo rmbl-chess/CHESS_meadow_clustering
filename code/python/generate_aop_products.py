@@ -60,6 +60,7 @@ import datetime as dt
 import json
 import logging
 import multiprocessing as mp
+import resource
 import os
 import shutil
 import subprocess
@@ -273,6 +274,49 @@ def git_commit() -> str:
 # per-tile work
 # ---------------------------------------------------------------------------
 _G: dict = {}
+
+
+# Per-worker peak, GB. Measured on a synthetic 1 km tile: the 500-row strip
+# (~0.9 GB read) plus ~2 GB of arithmetic; padded for chunk-decode buffers and
+# the libraries each spawned worker imports.
+WORKER_GB = {"base": 4.0, "uncertainty": 1.5}
+MAIN_GB = 3.0
+
+
+def memory_limit_bytes() -> int | None:
+    """The container's memory limit (cgroup v2 / v1), else physical RAM."""
+    for f in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            v = Path(f).read_text().strip()
+            if v.isdigit() and int(v) < 1 << 60:
+                return int(v)
+        except OSError:
+            pass
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (ValueError, OSError):
+        return None
+
+
+def safe_workers(requested: int, products: list[str]) -> int:
+    lim = memory_limit_bytes()
+    cube = {"pca", "indices", "uncertainty"} & set(products)
+    if lim is None or not cube:
+        return requested
+    per = WORKER_GB["base"] + (WORKER_GB["uncertainty"] if "uncertainty" in products else 0)
+    cap = max(1, int((0.85 * lim / 1e9 - MAIN_GB) / per))
+    if requested > cap:
+        logger.warning("--workers %d needs ~%.0f GB but the memory limit is %.0f GB; "
+                       "using %d workers (~%.1f GB each)", requested,
+                       requested * per + MAIN_GB, lim / 1e9, cap, per)
+        return cap
+    logger.info("memory limit %.0f GB: %d workers x ~%.1f GB fits", lim / 1e9, requested, per)
+    return requested
+
+
+def peak_rss_gb() -> float:
+    r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return r / 1e9 if sys.platform == "darwin" else r / 1e6
 
 
 def _init(state: dict) -> None:
@@ -491,7 +535,7 @@ def process_tile(t: tuple[int, int]) -> tuple[str, bool, str]:
             d["dest"].put(f, f"{tile_dir(spec, d['domain'], d['year'])}/{f.name}", "image/tiff")
             msgs.append(f"{prod}:{f.stat().st_size / 1e6:.0f}MB")
             f.unlink()
-        return label, True, f"{' '.join(msgs)} {time.time() - t0:.0f}s"
+        return label, True, f"{' '.join(msgs)} {time.time() - t0:.0f}s peak {peak_rss_gb():.1f}GB"
     except Exception as e:                                        # noqa: BLE001
         return label, False, repr(e)
     finally:
@@ -579,6 +623,7 @@ def run(a: argparse.Namespace) -> int:
     dest = Dest(a.dest)
     dest.check_write()
     tmp_dir = Path(a.tmp_dir); tmp_dir.mkdir(parents=True, exist_ok=True)
+    a.workers = safe_workers(a.workers, a.products)
 
     pca = pd.read_csv(a.pca_model)
     ds0 = open_aop_store(a.domains[0], a.year)
@@ -686,6 +731,9 @@ def main() -> int:
     a = build_parser().parse_args()
     logging.basicConfig(level=a.log_level, format="%(asctime)s  %(levelname)-7s  %(message)s",
                         datefmt="%H:%M:%S")
+    # botocore at DEBUG logs signed requests, including temporary credentials
+    for noisy in ("botocore", "boto3", "s3transfer", "urllib3"):
+        logging.getLogger(noisy).setLevel(max(logging.INFO, logging.getLogger().level))
     return run(a)
 
 
