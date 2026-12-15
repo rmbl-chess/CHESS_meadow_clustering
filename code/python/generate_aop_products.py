@@ -276,10 +276,10 @@ def git_commit() -> str:
 _G: dict = {}
 
 
-# Per-worker peak, GB. Measured on a synthetic 1 km tile: the 500-row strip
-# (~0.9 GB read) plus ~2 GB of arithmetic; padded for chunk-decode buffers and
-# the libraries each spawned worker imports.
-WORKER_GB = {"base": 4.0, "uncertainty": 1.5}
+# Per-worker budget, GB. On the Hub (2026-12-15) workers reached ~9 GB and were
+# still growing before the in-place rewrite + malloc settings; budget stays
+# conservative until the per-tile "peak" log lines show the real figure.
+WORKER_GB = {"base": 6.0, "uncertainty": 2.0}
 MAIN_GB = 3.0
 
 
@@ -402,21 +402,25 @@ def cube_products(d: dict, E: int, N: int) -> dict[str, np.ndarray]:
         # place by coordinates (tile edges at the mosaic boundary may be short)
         ri = (top - 0.5 - sub["northing"].values).round().astype(int)
         ci = (sub["easting"].values - E - 0.5).round().astype(int)
-        arr = sub.transpose("wavelength", "northing", "easting").values.astype(np.float32)
-        ok = arr > NO_DATA_SENTINEL
-        valid = ok[d["kept"]].all(axis=0)
-        arr = np.where(ok, arr, np.nan)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            norm = np.sqrt(np.nansum(arr ** 2, axis=0))
+        # memory: one strip is ~0.9 GB (426 x 500 x 1000 float32); work in place
+        # and keep temporaries to single bands, so the worker peak stays ~2x that
+        arr = np.require(sub.transpose("wavelength", "northing", "easting").values,
+                         np.float32, ["C", "W"])
+        bad = arr <= NO_DATA_SENTINEL
+        valid = ~bad[d["kept"]].any(axis=0)
+        arr[bad] = 0.0              # invalid -> 0: drops out of the norm and the PC matmul
+        del bad
+        norm = np.sqrt(np.einsum("bij,bij->ij", arr, arr))
         valid &= norm > 0
         R2, C2 = np.ix_(ri, ci)
         if "pca" in out:
-            x = arr[d["kept"]] / np.where(valid, norm, np.nan)
-            nb, h, w = x.shape
-            pcs = d["loadings"].T @ (x.reshape(nb, -1) - d["center"][:, None])
+            # L'(x/|x| - c) = (L'x)/|x| - L'c; Lfull has zero rows for dropped bands
+            nb, h, w = arr.shape
+            with np.errstate(invalid="ignore", divide="ignore"):
+                pcs = (d["Lfull"].T @ arr.reshape(nb, -1)) / norm.reshape(1, -1) - d["Lc"][:, None]
             pcs[:, ~valid.ravel()] = np.nan
             out["pca"][:, R2, C2] = pcs.reshape(N_PC, h, w)
+            del pcs
         if "indices" in out:
             b = lambda nm: arr[d["band_of"][nm]]                  # noqa: E731
             with np.errstate(invalid="ignore", divide="ignore"):
@@ -424,14 +428,28 @@ def cube_products(d: dict, E: int, N: int) -> dict[str, np.ndarray]:
                     v = index_value(kind, [b(nm) for nm in nms], nms, d, norm)
                     out["indices"][j][R2, C2] = np.where(valid, v, np.nan)
         if "uncertainty" in out:
-            u = ds.reflectance_uncertainty.sel(northing=ys, easting=xs).transpose(
-                "wavelength", "northing", "easting").values[d["kept"]].astype(np.float32)
-            rk = arr[d["kept"]]
-            with np.errstate(invalid="ignore", divide="ignore"), warnings.catch_warnings():
-                warnings.simplefilter("ignore", RuntimeWarning)
-                rel = np.nanmedian(np.where(rk > 0.01, u / rk, np.nan), axis=0)
-            out["uncertainty"][0][R2, C2] = np.where(valid, rel, np.nan)
-        del arr, ok
+            u = np.require(ds.reflectance_uncertainty.sel(northing=ys, easting=xs).transpose(
+                "wavelength", "northing", "easting").values, np.float32, ["C", "W"])
+            ku = u[d["kept"]]
+            del u
+            with np.errstate(invalid="ignore", divide="ignore"):
+                for i, bnd in enumerate(d["kept"]):            # band by band: no cube temps
+                    r = arr[bnd]
+                    ku[i] = np.where(r > 0.01, ku[i] / r, np.nan)
+            out["uncertainty"][0][R2, C2] = np.where(valid, nanmedian0_inplace(ku), np.nan)
+            del ku
+        del arr
+    return out
+
+
+def nanmedian0_inplace(a: np.ndarray) -> np.ndarray:
+    """np.nanmedian(a, axis=0) without its masked-array copies (sorts `a` in place)."""
+    n = (~np.isnan(a)).sum(axis=0)
+    a.sort(axis=0)                                            # NaNs sort last
+    m = np.maximum(n, 1)[None]
+    lo = np.take_along_axis(a, (m - 1) // 2, axis=0)[0]
+    hi = np.take_along_axis(a, m // 2, axis=0)[0]
+    return np.where(n > 0, 0.5 * (lo + hi), np.nan).astype(np.float32)
     return out
 
 
@@ -540,6 +558,17 @@ def process_tile(t: tuple[int, int]) -> tuple[str, bool, str]:
         return label, False, repr(e)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+        release_memory()
+
+
+def release_memory() -> None:
+    """Hand freed heap back to the OS between tiles (glibc only)."""
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except (OSError, AttributeError):
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -624,11 +653,19 @@ def run(a: argparse.Namespace) -> int:
     dest.check_write()
     tmp_dir = Path(a.tmp_dir); tmp_dir.mkdir(parents=True, exist_ok=True)
     a.workers = safe_workers(a.workers, a.products)
+    # glibc otherwise keeps freed 25 MB chunk buffers in per-thread arenas and
+    # workers grow without bound (seen: ~9 GB each). Inherited by spawned workers.
+    os.environ.setdefault("MALLOC_ARENA_MAX", "2")
+    os.environ.setdefault("MALLOC_MMAP_THRESHOLD_", str(4 << 20))
 
     pca = pd.read_csv(a.pca_model)
     ds0 = open_aop_store(a.domains[0], a.year)
     wl = ds0["wavelength"].values.astype(float)
     kept = resolve_kept_bands(pca, wl)
+    L = pca[[f"PC{k:02d}" for k in range(1, N_PC + 1)]].to_numpy(np.float32)
+    Lfull = np.zeros((len(wl), N_PC), np.float32)
+    Lfull[kept] = L
+    Lc = (L.T @ pca["center"].to_numpy(np.float32)).astype(np.float32)
     band_of = {nm: int(np.argmin(np.abs(wl - nm)))
                for x in INDEX_DEFS for nm in x[2]}
     specs = product_specs(a, kept + 1, wl)
@@ -673,8 +710,7 @@ def run(a: argparse.Namespace) -> int:
             if stale.is_dir():
                 shutil.rmtree(stale, ignore_errors=True)
         state = dict(domain=dom, year=a.year, products=a.products, specs=specs,
-                     kept=kept, loadings=pca[[f"PC{k:02d}" for k in range(1, N_PC + 1)]]
-                     .to_numpy(np.float32), center=pca["center"].to_numpy(np.float32),
+                     kept=kept, Lfull=Lfull, Lc=Lc,
                      band_of=band_of, wl=wl, fl=fl, stage=stage, existing=existing,
                      overwrite=a.overwrite, dest_str=a.dest, tmp_dir=str(tmp_dir),
                      glt_url=f"/vsicurl/{AOP_BASE}/glt/{dom}_{a.year}_mosaic_glt.tif",
@@ -692,8 +728,10 @@ def run(a: argparse.Namespace) -> int:
         t0 = time.time(); n_ok = n_fail = 0
         # spawn, not Linux's default fork: the parent has already opened icechunk, and
         # its tokio runtime does not survive fork (workers panic / hang at 0% CPU)
+        # max_tasks_per_child recycles workers so any residual growth is bounded
         with ProcessPoolExecutor(a.workers, mp_context=mp.get_context("spawn"),
-                                 initializer=_init, initargs=(state,)) as ex:
+                                 initializer=_init, initargs=(state,),
+                                 max_tasks_per_child=5) as ex:
             for k, (lab, ok, msg) in enumerate(ex.map(process_tile, pairs), 1):
                 n_ok += ok; n_fail += (not ok)
                 (logger.info if ok else logger.warning)("[%d/%d] %s %s %s", k, len(pairs), lab,
