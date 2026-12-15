@@ -69,7 +69,7 @@ python code/python/mosaic_aop_products.py --year 2018 --domains CRBU
   - finished COGs, or the remaining bands of an interrupted per-band assembly
 
   The generator refuses to resume if the product definition (bands, scales or PCA basis) no longer matches the staged `product_metadata.json`; bump `--version` instead. `--overwrite` regenerates everything.
-- **Server:** Large (8 CPU / 32 GB). Each worker peaks at about 3 GB (500-row strips).
+- **Server:** XLarge (32 CPU / 64 GB). Workers peak at ~5.5 GB each with all four products (measured on the Hub), so use `--workers 9`; the script caps workers to the server's memory limit automatically (4 on Large).
 - **Disk:**
   - Step 1 keeps only one tile per worker in `/tmp`.
   - Step 2 needs about 1.4× the product size free in `--tmp-dir`     (interior 1 km tiles: pca 28 MB and qa 14 MB measured; indices ~24 MB for 14 bands and uncertainty ~2 MB are estimates scaled from the 7-band test, to confirm with the first Hub tile. So CRBU 2025 at 525 tiles ≈ 15 / 13 / 1 / 7 GB staged, ~1.3× more with overviews; all four domain-years ≈ 120 GB staged, ~150 GB of shared COGs). It falls back to one COG per band when space is short. Point `--tmp-dir` at the node's scratch disk, not EFS home.

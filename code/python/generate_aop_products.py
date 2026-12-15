@@ -276,10 +276,9 @@ def git_commit() -> str:
 _G: dict = {}
 
 
-# Per-worker budget, GB. On the Hub (2026-12-15) workers reached ~9 GB and were
-# still growing before the in-place rewrite + malloc settings; budget stays
-# conservative until the per-tile "peak" log lines show the real figure.
-WORKER_GB = {"base": 6.0, "uncertainty": 2.0}
+# Per-worker budget, GB. Measured on the Hub (2026-12-15, after the in-place
+# rewrite): workers peak at ~5.5 GB with all four products; +0.5 GB margin.
+WORKER_GB = {"base": 4.5, "uncertainty": 1.5}
 MAIN_GB = 3.0
 
 
