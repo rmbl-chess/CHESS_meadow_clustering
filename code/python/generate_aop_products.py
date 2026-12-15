@@ -67,7 +67,8 @@ import subprocess
 import sys
 import time
 import warnings
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
 import numpy as np
@@ -724,17 +725,34 @@ def run(a: argparse.Namespace) -> int:
                     ",".join(a.products), a.dest)
         if not pairs:
             continue
-        t0 = time.time(); n_ok = n_fail = 0
-        # spawn, not Linux's default fork: the parent has already opened icechunk, and
-        # its tokio runtime does not survive fork (workers panic / hang at 0% CPU)
-        # max_tasks_per_child recycles workers so any residual growth is bounded
-        with ProcessPoolExecutor(a.workers, mp_context=mp.get_context("spawn"),
-                                 initializer=_init, initargs=(state,),
-                                 max_tasks_per_child=5) as ex:
-            for k, (lab, ok, msg) in enumerate(ex.map(process_tile, pairs), 1):
-                n_ok += ok; n_fail += (not ok)
-                (logger.info if ok else logger.warning)("[%d/%d] %s %s %s", k, len(pairs), lab,
-                                                         "ok" if ok else "FAILED", msg)
+        t0 = time.time(); n_ok = n_fail = 0; k = 0
+        # A fresh pool per batch bounds any per-worker heap growth. It replaces
+        # max_tasks_per_child, which hung or broke the pool on the Hub when the
+        # workers were replaced (runs died at ~35-45 tiles = 9 workers x 4-5).
+        # Spawn, not Linux's default fork: the parent has already opened
+        # icechunk, whose tokio runtime does not survive fork.
+        batch = a.workers * a.tiles_per_worker
+        for b0 in range(0, len(pairs), batch):
+            chunk = pairs[b0:b0 + batch]
+            done = set()
+            try:
+                with ProcessPoolExecutor(a.workers, mp_context=mp.get_context("spawn"),
+                                         initializer=_init, initargs=(state,)) as ex:
+                    futs = {ex.submit(process_tile, t): t for t in chunk}
+                    for f in as_completed(futs):
+                        lab, ok, msg = f.result()
+                        done.add(futs[f]); k += 1
+                        n_ok += ok; n_fail += (not ok)
+                        (logger.info if ok else logger.warning)(
+                            "[%d/%d] %s %s %s", k, len(pairs), lab, "ok" if ok else "FAILED", msg)
+            except BrokenProcessPool as e:
+                # a worker died (e.g. killed for memory): log it, keep going;
+                # the unfinished tiles are retried by the next pass / rerun
+                lost = [f"{E}_{N}" for E, N in chunk if (E, N) not in done]
+                n_fail += len(lost); k += len(lost)
+                logger.error("worker pool broke (%s); %d tiles in this batch not done: %s",
+                             e, len(lost), " ".join(lost[:12]) + (" ..." if len(lost) > 12 else ""))
+            release_memory()
         logger.info("%s done: %d ok, %d failed (%.1f min)", dom, n_ok, n_fail,
                     (time.time() - t0) / 60)
         rc |= int(n_fail > 0)
@@ -757,6 +775,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--tile-limit", type=int, default=None)
     p.add_argument("--tiles", nargs="*", default=None, help="E_N lower-left corners, e.g. 332000_4303000")
+    p.add_argument("--tiles-per-worker", type=int, default=4,
+                   help="tiles per worker before the pool is recreated (bounds memory growth)")
     p.add_argument("--overwrite", action="store_true",
                    help="regenerate tiles already staged (default: skip them, so an "
                         "interrupted run resumes where it stopped)")
