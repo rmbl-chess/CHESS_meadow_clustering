@@ -14,21 +14,24 @@ Stage 1 of the endmember workflow (docs/unmixing_plan.md):
 Inputs, all on the shared 1 m grid (origin 316000 / 4327000, EPSG:32613):
   - indices_v1 and qa_v1 from generate_aop_products.py: staged 1 km tiles if
     present, else a window of the assembled COG
-  - CHESS25 lidar CHM (1 m, public)
+  - CHESS25 lidar CHM and DTM (1 m, public)
   - SDP R3D018 Basic Landcover (UG, 1 m, NAIP 2017/2019 + 2019 lidar): used to
     stratify and to exclude buildings / pavement, never as the sole rule
 
 Rules (sunlit pixels; thresholds set from index quantiles by landcover class
 on 10 CRBU 2025 tiles, 2026-12-15 — see RULES):
   gv       conifer / deciduous tree / shrub / herb, by landcover + CHM,
-           NDVI high for that life form
+           NDVI high for that life form; herb_alpine (>= 3500 m, NDVI >= 0.75)
   soil     NDVI <= 0.12, CAI <= 0.005 (soil/rock CAI <= 0; litter >= 0.015),
            not dark, CHM < 0.5
-  npv      NDVI <= 0.30, CAI >= 0.015, NDLI >= 0; subclasses wood (CHM >= 2:
-           snags) and litter (CHM < 0.5)
+  npv      NDVI <= 0.30, CAI >= 0.015, NDLI >= 0; subclasses wood (CHM >= 2,
+           slope <= 40: snags), litter (CHM < 0.5, < 3500 m) and litter_alpine
+           (>= 3500 m: possibly lichen on rock, kept apart for review)
   water    landcover water, L2 <= 0.4, NDVI <= 0.1 (sunlit not required)
-  snow     |NDVI| < 0.1, L2 >= 8, NDWI(860/1240) >= 0.2 (snow is far darker
-           at 1240 nm than at 860; bright roofs have NDWI < 0)
+  snow     |NDVI| < 0.1, L2 >= 4, NDWI(860/1240) >= 0.4 (snow is far darker
+           at 1240 nm than at 860; rock and roofs have NDWI < 0)
+r2 (2026-12-15) re-checked these on 132 tiles spread over CRBU 2025, by
+landcover and elevation band.
   shade    (diagnostic only) not sunlit, L2 <= 0.5: checks whether a zero
            shade endmember is adequate
 All classes exclude pixels within 15 m of landcover buildings / pavement
@@ -56,7 +59,9 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -71,11 +76,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from extract_acquisition_covariates import GDAL_ENV  # noqa: E402
 
 logger = logging.getLogger("select_endmember_candidates")
+# transient S3 HTTP errors under parallel reads otherwise surface as "not a
+# supported format" (env, not rasterio.Env: worker threads don't inherit Env)
+for _k, _v in (("GDAL_HTTP_MAX_RETRY", "5"), ("GDAL_HTTP_RETRY_DELAY", "2")):
+    os.environ.setdefault(_k, _v)
 
 BUCKET = "rmbl-chess-data"
 HTTP = "https://rmbl-chess-data.s3.us-east-2.amazonaws.com"
 DERIVED = "AOP/spectrometer/derived"
 CHM_URL = HTTP + "/AOP/lidar/CHESS25_{d}_CHM_1m_{v}.tif"
+DTM_URL = HTTP + "/AOP/lidar/CHESS25_{d}_DTM_1m_{v}.tif"
 LIDAR_VERSION = {"CRBU": "v3", "ALMO": "v2", "UPTA": "v2"}
 # SDP R3D018 Basic Landcover (Upper Gunnison, 1 m)
 LANDCOVER_URL = ("https://rmbl-sdp.s3.us-east-2.amazonaws.com/data_products/released/"
@@ -87,7 +97,8 @@ BUILT = (7, 8)
 FOREST = (1, 2, 11, 12)
 BUILT_BUFFER_M = 15        # roofs, lots and roads cluster around mapped buildings
 TILE = 1000
-RULE_VERSION = "r1-2026-12-15"
+RULE_VERSION = "r2-2026-12-15"
+ALPINE_M = 3500           # above: alpine turf greenness, lichen-on-rock risk
 
 # class -> subclass -> rule. Each rule is a function of the layer dict L
 # (indices by name, qa by name, chm, lc). Thresholds: see module docstring.
@@ -97,6 +108,9 @@ RULES = {
         "deciduous_tree": lambda L: (L["lc"] == 2) & (L["chm"] >= 3) & (L["ndvi"] >= 0.88),
         "shrub": lambda L: (L["lc"] == 10) & (L["chm"] >= 0.5) & (L["ndvi"] >= 0.85),
         "herb": lambda L: np.isin(L["lc"], (3, 9)) & (L["chm"] < 0.3) & (L["ndvi"] >= 0.85),
+        # alpine meadow NDVI 95th pct is 0.79 (3500-3800 m), so "herb" never reaches it
+        "herb_alpine": lambda L: (L["lc"] == 3) & (L["chm"] < 0.3) & (L["dem"] >= ALPINE_M)
+        & (L["ndvi"] >= 0.75),
     },
     "soil": {
         "soil_rock": lambda L: (L["ndvi"] <= 0.12) & (L["cai"] <= 0.005) & (L["l2_norm"] >= 1.0)
@@ -104,15 +118,20 @@ RULES = {
     },
     "npv": {
         "wood": lambda L: (L["ndvi"] <= 0.30) & (L["cai"] >= 0.015) & (L["ndli"] >= 0)
-        & (L["chm"] >= 2) & np.isin(L["lc"], FOREST),   # snags; tall NPV elsewhere = roofs
+        & (L["chm"] >= 2) & np.isin(L["lc"], FOREST)    # snags; tall NPV elsewhere = roofs
+        & (L["slope"] <= 40),                           # steep "tall" pixels = cliff CHM artifacts
         "litter": lambda L: (L["ndvi"] <= 0.30) & (L["cai"] >= 0.015) & (L["ndli"] >= 0)
-        & (L["chm"] < 0.5) & ~np.isin(L["lc"], (4, 5)),
+        & (L["chm"] < 0.5) & ~np.isin(L["lc"], (4, 5)) & (L["dem"] < ALPINE_M),
+        # same indices above treeline are likely lichen-covered rock: kept apart for review
+        "litter_alpine": lambda L: (L["ndvi"] <= 0.30) & (L["cai"] >= 0.015) & (L["ndli"] >= 0)
+        & (L["chm"] < 0.5) & ~np.isin(L["lc"], (4, 5)) & (L["dem"] >= ALPINE_M),
     },
     "water": {
         "water": lambda L: (L["lc"] == 4) & (L["l2_norm"] <= 0.4) & (L["ndvi"] <= 0.1),
     },
     "snow": {
-        "snow": lambda L: (np.abs(L["ndvi"]) < 0.1) & (L["l2_norm"] >= 8) & (L["ndwi"] >= 0.2),
+        # late-June snow is aged: L2 mostly 6-8; NDWI is bimodal (rock < 0, snow 0.5-0.8)
+        "snow": lambda L: (np.abs(L["ndvi"]) < 0.1) & (L["l2_norm"] >= 4) & (L["ndwi"] >= 0.4),
     },
     "shade": {
         "shade_check": lambda L: (L["l2_norm"] <= 0.5) & ~np.isin(L["lc"], (4,)),
@@ -181,16 +200,44 @@ def thin(rr: np.ndarray, cc: np.ndarray, spacing: int, k: int, rng) -> np.ndarra
 
 
 def tile_candidates(domain: str, year: int, E: int, N: int, a, polys) -> pd.DataFrame:
+    """One tile, retried; a tile that keeps failing is logged and skipped."""
+    for attempt in range(3):
+        try:
+            return _tile_candidates(domain, year, E, N, a, polys)
+        except Exception as e:   # noqa: BLE001 — network reads; never kill the run
+            err = e
+            time.sleep(5 * (attempt + 1))
+    if "all nodata" in str(err):   # persistent: the lidar / landcover extent ends here
+        logger.info("%s %d %d_%d: %s (outside coverage); skipped", domain, year, E, N, err)
+        return pd.DataFrame()
+    logger.error("%s %d %d_%d: failed after 3 attempts (%s); skipped", domain, year, E, N, err)
+    return pd.DataFrame({"_failed": [f"{E}_{N}"]})
+
+
+def _tile_candidates(domain: str, year: int, E: int, N: int, a, polys) -> pd.DataFrame:
     idx, ok_i = read_product("indices", domain, year, E, N)
     qa, ok_q = read_product("qa", domain, year, E, N)
     if not (ok_i and ok_q):
-        logger.warning("%s %d %d_%d: indices/qa not available; skipped", domain, year, E, N)
-        return pd.DataFrame()
+        raise RuntimeError("indices/qa not readable (staged tile or COG)")
     L = {**idx, **qa}
     L["chm"] = read_window(CHM_URL.format(d=domain, v=LIDAR_VERSION[domain]), E, N,
                            np.nan).astype("float32")
+    L["dem"] = read_window(DTM_URL.format(d=domain, v=LIDAR_VERSION[domain]), E, N,
+                           np.nan).astype("float32")
     L["lc"] = read_window(LANDCOVER_URL, E, N, 0)
-    valid = np.isfinite(L["ndvi"]) & np.isfinite(L["chm"]) & (L["lc"] > 0)
+    # a read that fails silently comes back as nodata; seen once as an all-NaN qa
+    # tile (every pixel "shaded"). Raise so tile_candidates retries it.
+    has = np.isfinite(L["ndvi"])
+    # qa shares the indices footprint; lidar / landcover may legitimately stop short
+    # of it at the domain edge, so for those only zero overlap is suspicious.
+    if has.sum() > 1000:
+        if (np.isfinite(L["sunlit"]) & has).sum() < 0.5 * has.sum():
+            raise RuntimeError("qa mostly nodata where indices are valid")
+        for k, ok in (("chm", np.isfinite(L["chm"])), ("dem", np.isfinite(L["dem"])),
+                      ("lc", L["lc"] > 0)):
+            if not (ok & has).any():
+                raise RuntimeError(f"{k} all nodata where indices are valid")
+    valid = has & np.isfinite(L["chm"]) & (L["lc"] > 0)
     is_built = np.isin(L["lc"], BUILT)
     dist_built = (ndimage.distance_transform_edt(~is_built) if is_built.any()
                   else np.full(is_built.shape, np.inf, np.float32))
@@ -208,7 +255,7 @@ def tile_candidates(domain: str, year: int, E: int, N: int, a, polys) -> pd.Data
             rec = dict(class_=cls, subclass=sub, source=source, polygon_id=poly_id,
                        x_utm=E + c + 0.5, y_utm=N + TILE - r - 0.5, tile=f"{E}_{N}",
                        landcover=LC_NAMES.get(int(L["lc"][r, c]), "none"),
-                       chm=float(L["chm"][r, c]), n_pure=int(pure.sum()),
+                       chm=float(L["chm"][r, c]), dem=float(L["dem"][r, c]), n_pure=int(pure.sum()),
                        dist_built_m=float(min(dist_built[r, c], 9999)))
             for k in list(idx) + ["line_idx", "acq_doy", "cos_i", "slope", "aspect",
                                   "solar_zenith", "sunlit"]:
@@ -283,7 +330,12 @@ def run(a: argparse.Namespace) -> int:
         logger.info("%s %d: %d tiles", dom, a.year, len(tiles))
         with rasterio.Env(**GDAL_ENV), ThreadPoolExecutor(a.workers) as ex:
             parts = list(ex.map(lambda t: tile_candidates(dom, a.year, *t, a, polys), tiles))
-        df = pd.concat([p for p in parts if len(p)], ignore_index=True)
+        failed = [p["_failed"].iloc[0] for p in parts if "_failed" in p]
+        if failed:
+            logger.warning("%s %d: %d tiles skipped after retries (rerun with --tiles): %s",
+                           dom, a.year, len(failed), " ".join(failed))
+        ok = [p for p in parts if len(p) and "_failed" not in p]
+        df = pd.concat(ok, ignore_index=True) if ok else pd.DataFrame()
         if df.empty:
             logger.warning("%s %d: no candidates", dom, a.year)
             continue

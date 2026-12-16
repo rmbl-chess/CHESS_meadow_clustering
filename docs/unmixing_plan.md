@@ -41,7 +41,7 @@ alongside the `pca` / `indices` / `uncertainty` / `qa` products
 | 5. Unmix | add an `unmix` product to `generate_aop_products.py` (cube read per tile) | Hub | `fractions_v1`, `unmix_rmse` |
 | 6. Validate | 2025 meadow plot cover (`Non-vegetated dirt` / `rock` / `NPV`), 2018 Bare / Litter, year-effect bare points; synthetic mixtures | local | validation report |
 
-## Stage 1 rules (r1, 2026-12-15)
+## Stage 1 rules (r1 → r2, 2026-12-15)
 
 - **Inputs:** the staged `indices_v1` / `qa_v1` tiles (or windows of the
   assembled COGs), the CHESS25 CHM, and SDP R3D018 landcover.
@@ -59,7 +59,25 @@ alongside the `pca` / `indices` / `uncertainty` / `qa` products
   buildings or pavement, and `dist_built_m` is kept for review. NPV wood must
   be in forest landcover, because tall NPV in town was rooftops.
 
-**First test** (8 southern CRBU 2025 tiles):
+**r2 (2026-12-15), re-checked domain-wide:** pixel distributions on 132 tiles spread over
+CRBU 2025, by landcover × elevation band (flights DOY 178–188).
+
+| Change | Why |
+|---|---|
+| snow: L2 ≥ 8 → ≥ 4, NDWI ≥ 0.2 → ≥ 0.4 | Late-June snow is aged: L2 is mostly 6–8, and L2 ≥ 8 kept only ~2% of it. NDWI is bimodal for bright alpine pixels (rock < 0, snow 0.5–0.8). This takes snow from 0 candidates to plenty above 3500 m. |
+| new `herb_alpine` (≥ 3500 m, NDVI ≥ 0.75) | The 95th-percentile NDVI of alpine meadow is 0.79 at 3500–3800 m and 0.65 above 3800 m, so `herb` (≥ 0.85) never samples alpine turf. |
+| `litter` split at 3500 m, adding `litter_alpine` | Above treeline, CAI > 0 with low NDVI is likely lichen-covered rock, which has the same index signature. Kept apart; decide from the spectra in stage 4. |
+| NPV `wood`: slope ≤ 40° | A quarter of the passing pixels were on slopes > 52°: cliff artifacts in the CHM. Evergreen pixels above 3800 m with CHM ≥ 3 have NDVI 0.19 and slope 72°. |
+| `dem` column added | Allows stratifying by elevation in review and pruning. |
+
+Rules checked and left unchanged:
+- **conifer, deciduous tree, shrub:** the thresholds sit near the per-class median-to-75th percentile at every elevation band.
+- **water:** median L2 0.15.
+- **soil:** median NDVI 0.10–0.14 on rock above 3200 m.
+
+The soil bundle is dominated by alpine talus: 23–42% of sunlit pixels above 3500 m pass, against about 1% below 2900 m. Stratify soil by elevation or geology when pruning, so the low-elevation shale soils aren't swamped.
+
+**First test, r1** (8 southern CRBU 2025 tiles):
 
 | Class | Subclass | Candidates | Landcover | Median indices |
 |---|---|---|---|---|
@@ -75,7 +93,7 @@ alongside the `pca` / `indices` / `uncertainty` / `qa` products
 
 ## Open decisions
 
-- **Snow:** summer flights leave only residual patches. Candidates must come
+- **Snow:** summer flights leave only aged residual patches (r2 now finds them above 3500 m). Candidates come
   from the high-elevation tiles; a polygon pass may be needed.
 - **Soil/rock sub-bundles:** add a geology stratifier (shale / granite /
   talus) if one class bundle leaves structured residuals.
