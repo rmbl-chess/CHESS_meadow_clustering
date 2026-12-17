@@ -39,7 +39,7 @@ alongside the `pca` / `indices` / `uncertainty` / `qa` products
 |---|---|---|---|
 | 1. Candidate pool | `code/python/select_endmember_candidates.py` | local or Hub (public data) | `data/derived/endmembers/endmember_candidates_<D>_<Y>.gpkg` + counts CSV |
 | 2. Review | QGIS: delete bad points; draw polygons (fields `class`, `subclass`) for NPV, snow and water types; rerun stage 1 with `--polygons` | team | reviewed GeoPackage |
-| 3. Spectra | adapt `extract_year_effect_spectra.py` (single pixel + 3×3; same `point_id`, `x_utm`, `y_utm`) | Hub | candidate spectra |
+| 3. Spectra | `code/python/extract_endmember_spectra.py`: pixel + 3×3 mean, 3×3 spectral-angle purity; reads each 500×500 store block once | Hub | `data/derived/endmembers/endmember_spectra_<D>_<Y>.parquet` |
 | 3b. In-situ | `code/python/ingest_insitu_spectra.py`: download, QC, average replicates, map targets to classes, resample to NEON 2025 bands | local | `data/derived/endmembers/insitu_*` |
 | 3c. Bridge | AOP 3×3 vs proximal plot means at the 25 sites → per-band gain / offset, ground → AOP | Hub | bridge CSV |
 | 4. Library | label each candidate by nearest in-situ material (spectral angle, 400–2300 nm); flag cross-class matches; prune per class within in-situ material strata (EAR / MASA / CoB) | local | endmember library CSV, versioned |
@@ -183,6 +183,24 @@ brightness floor (L2 ≥ 2.0) for NPV and GV tree candidates. r4 does not includ
 | Soil/rock | — | 83 | — | NDVI 0.10, CAI −0.015 |
 | Water | — | 41 | — | L2 0.10 (earlier run) |
 | Snow | — | 0 | — | none at these elevations |
+
+## Stage 3 on the Hub
+
+1. On the Hub, pull the branch. Upload the three stage-1 GeoPackages (about 66 MB) to `data/derived/endmembers/` with the JupyterLab file browser.
+2. Run, from the repo root (resumable: rerun the same command after an interruption):
+   ```bash
+   python code/python/extract_endmember_spectra.py --domains CRBU ALMO UPTA --workers 8
+   ```
+3. Download `endmember_spectra_<D>_2025.parquet` (one per domain) and `endmember_spectra_2025_wavelengths.csv`.
+
+- **Size:** 165k candidates and roughly 0.5 GB of output. Each worker holds one block of at most 0.45 GB, so 8 workers fit on a Large server.
+- **Speed:** locally (outside AWS), 2 UPTA tiles took 1.3 min with 2 workers. 1,131 tiles should take well under an hour on the Hub.
+- **Checks:**
+  - The log reports `ndvi1` (the pixel) against the stage-1 `ndvi`. On the test tiles they match exactly (r = 1.000), so the candidate and store grids line up.
+  - A coordinate that is off the store grid stops the run.
+- **Server:** Large (8 CPU / 32 GB), `--workers 8`. The run is limited by reads and decompression, not memory.
+- **Resume:** finished tiles are skipped and an in-progress tile is redone. Delete `endmember_spectra_<D>_2025_parts/` after rerunning stage 1, because parts are keyed by tile only.
+- `--classes` drops classes (for example `shade_check`, 21k points) if time is short.
 
 ## In-situ spectra (2025)
 
