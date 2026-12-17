@@ -10,9 +10,12 @@ alongside the `pca` / `indices` / `uncertainty` / `qa` products
 ## Approach
 
 - **Endmembers come from the image itself, at near-pure 1 m pixels.**
-  Library spectra (USGS splib07, ECOSTRESS) are used only to label and
-  sanity-check candidates. They carry no residual errors from NEON's
-  atmospheric correction, so as endmembers they would bias the fractions.
+  Reference spectra are used to label and vet candidates, not as endmembers.
+  They carry no residual errors from NEON's atmospheric correction and no 1 m
+  canopy structure, so as endmembers they would bias the fractions.
+  - The main reference is the 2025 CHESS in-situ ASD set (local materials; see
+    "In-situ spectra" below).
+  - USGS splib07 and ECOSTRESS are the fallback.
 - **Each class is a bundle, not a mean.** Each class gets 5–15 spectra,
   pruned from 50–200 candidates using the VIPER Tools metrics:
   - EAR: endmember average RMSE
@@ -37,9 +40,11 @@ alongside the `pca` / `indices` / `uncertainty` / `qa` products
 | 1. Candidate pool | `code/python/select_endmember_candidates.py` | local or Hub (public data) | `data/derived/endmembers/endmember_candidates_<D>_<Y>.gpkg` + counts CSV |
 | 2. Review | QGIS: delete bad points; draw polygons (fields `class`, `subclass`) for NPV, snow and water types; rerun stage 1 with `--polygons` | team | reviewed GeoPackage |
 | 3. Spectra | adapt `extract_year_effect_spectra.py` (single pixel + 3×3; same `point_id`, `x_utm`, `y_utm`) | Hub | candidate spectra |
-| 4. Library | prune per class (EAR / MASA / CoB); check against splib07 / ECOSTRESS features | local | endmember library CSV, versioned |
+| 3b. In-situ | `code/python/ingest_insitu_spectra.py`: download, QC, average replicates, map targets to classes, resample to NEON 2025 bands | local | `data/derived/endmembers/insitu_*` |
+| 3c. Bridge | AOP 3×3 vs proximal plot means at the 25 sites → per-band gain / offset, ground → AOP | Hub | bridge CSV |
+| 4. Library | label each candidate by nearest in-situ material (spectral angle, 400–2300 nm); flag cross-class matches; prune per class within in-situ material strata (EAR / MASA / CoB) | local | endmember library CSV, versioned |
 | 5. Unmix | add an `unmix` product to `generate_aop_products.py` (cube read per tile) | Hub | `fractions_v1`, `unmix_rmse` |
-| 6. Validate | 2025 meadow plot cover (`Non-vegetated dirt` / `rock` / `NPV`), 2018 Bare / Litter, year-effect bare points; synthetic mixtures | local | validation report |
+| 6. Validate | (a) unmix the 25 proximal plot spectra vs their field cover (no geolocation or atmosphere error); (b) unmix AOP at the same sites; (c) 2025 meadow plot cover (`Non-vegetated dirt` / `rock` / `NPV`), 2018 Bare / Litter, year-effect bare points; synthetic mixtures | local | validation report |
 
 ## Stage 1 rules (r1 → r3, 2026-12-15/16)
 
@@ -103,6 +108,19 @@ Effect on 7 rock- and crown-heavy CRBU tiles:
 
 The crown files are lab data and are not in the repo. Pass the folder of `*_Crowns.shp` files with `--dead-crowns`.
 
+**Shade check (2026-12-17).** Forest candidates almost always border mask-flagged
+shade (within 2 m: wood_crown 100%, wood 93%, conifer 96%), because the JPL mask
+flags only cast shadow. On 1,511 sampled candidates:
+- More shaded neighbours dimmed `wood` by about 10% (L2 5.0 → 4.5). ARVI, NDVI,
+  NDLI and CAI/L2 did not change: a uniform drop in brightness, which the shade
+  endmember absorbs.
+- Crown pixels bordering shade are the *brighter*, less green snag faces.
+- Shaded pixels have a median L2 of 0.29; NPV candidates have a 10th percentile of 2.6 or more.
+
+So shade adjacency is recorded as `shade_n3` / `shade_frac5`, not filtered.
+Stage 4 tests whether shade-adjacent candidates prune worse. A possible r4 floor
+is L2 ≥ 2.0 for NPV and GV tree candidates.
+
 **First test, r1** (8 southern CRBU 2025 tiles):
 
 | Class | Subclass | Candidates | Landcover | Median indices |
@@ -116,6 +134,60 @@ The crown files are lab data and are not in the repo. Pass the folder of `*_Crow
 | Soil/rock | — | 83 | — | NDVI 0.10, CAI −0.015 |
 | Water | — | 41 | — | L2 0.10 (earlier run) |
 | Snow | — | 0 | — | none at these elevations |
+
+## In-situ spectra (2025)
+
+**Source:** Kanaley et al. 2025, ESS-DIVE
+[doi:10.15485/2997555](https://doi.org/10.15485/2997555). ASD FieldSpec4,
+350–2500 nm, 2025-06-26 to 07-12, almost all CRBU.
+
+| Mode | Targets | Contents | Role |
+|---|---|---|---|
+| Contact probe (`cp`, lamp) | 256 spectra | NPV 120: wood decay series, bark, sage wood, litters, lichen incl. on rock. Soil 84, rock 41 (granite, red, orange, gray), gravel 9 | material reference: candidate labelling, pruning strata |
+| Leaf clip (`lc`, lab) | 120 spectra | Dead fir needles, cones, stems, senescing leaves, flowers | material reference (NPV wood / crown) |
+| Proximal (`prx`, sunlit, 8° FOV, ±48 h of AOP) | 478 plot + 71 pure | 25 meadow plots of 1×1 m, all in the 2025 site table with field cover incl. NPV / dirt / rock. Pure-surface PV, soil, rock, NPV at 7 of them | ground ↔ AOP bridge; validation |
+
+**How it combines with the image candidates:**
+- **Not endmembers by default.** Lamp-lit, centimetre-scale spectra lack the
+  atmosphere and 1 m structure.
+- **Hybrid library is a stage-5 test arm only.** Add bridge-corrected in-situ
+  spectra for materials with no pure 1 m pixels: lichen on rock, meadow herb
+  litter, dark low-elevation soils. Compare three libraries (image-only,
+  hybrid, in-situ-only) on RMSE and stage-6 validation.
+
+**Ingest (2026-12-17):** 905 spectra in 196 targets.
+- 15 metadata rows have no published spectrum.
+- 7 endmember replicates fail the cosine-similarity QC (< 0.985).
+
+| Class | Subclass | Targets (cp / lc / prx) |
+|---|---|---|
+| npv | litter | 21 / 12 / 2 |
+| npv | wood | 10 / 5 / 1 |
+| npv | lichen, lichen on rock | 10 / 0 / 0 |
+| npv | mixed with PV | 7 / 4 / 0 |
+| soil | soil | 26 / 0 / 3 |
+| soil | rock, rock with lichen | 13 / 0 / 3 |
+| soil | gravel | 2 / 0 / 0 |
+| gv | leaf / canopy | 1 / 22 / 5 |
+| plot | plot | 25 (prx) |
+| excluded | flowers, bad | 24 |
+
+**First check of the r3 rules against the in-situ spectra.** ARVI ≥ 0.10:
+- Rejects all in-situ rock and gravel, and 89% of soil.
+- Keeps only 52–60% of contact-probe litter and wood, and none of the 3
+  sunlit proximal NPV targets (ARVI 0.07–0.08).
+- Rejects lichen on rock (ARVI 0.00–0.05, CAI 0.036). Bare in-situ rock has
+  CAI −0.022, so the CAI > 0 "rock-litter" in r2 was probably lichen-covered
+  rock.
+
+So the floor trades NPV recall for precision. In stage 4, full-spectrum
+matching against these targets should replace index thresholds where it
+separates lichen from litter better.
+
+**Caveats:**
+- Proximal spectra stop at 2300 nm (noisy above).
+- Most `cp` and all `lc` spectra have only an area code, no site.
+- No snow, water or forest-canopy measurements; little outside CRBU.
 
 ## Open decisions
 

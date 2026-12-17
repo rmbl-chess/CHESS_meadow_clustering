@@ -41,6 +41,11 @@ All classes exclude pixels within 15 m of landcover buildings / pavement
 must pass its rule over its whole 3x3 neighbourhood (plus-shaped for NPV
 wood, which is narrow) so edge and misregistered pixels drop out. Candidates
 are thinned to at most one per --spacing m cell and --per-tile per class.
+shade_n3 (0-8) and shade_frac5 (0-1) count shaded neighbours in the 3x3 / 5x5
+window, centre excluded. The JPL mask flags cast shadow only, so forest pixels
+nearly always border shade; spectra showed only a ~10% brightness drop with
+more shaded neighbours (2026-12-17), so these are for review and pruning, not a
+filter.
 
 Output: <out-dir>/endmember_candidates_<D>_<Y>.gpkg (layer "candidates":
 class, subclass, source, x_utm, y_utm, tile, indices, QA, chm, landcover)
@@ -260,6 +265,11 @@ def _tile_candidates(domain: str, year: int, E: int, N: int, a, polys) -> pd.Dat
                   else np.full(is_built.shape, np.inf, np.float32))
     built = dist_built <= BUILT_BUFFER_M
     sunlit = L["sunlit"] == 1
+    # shaded neighbours (centre excluded), for review / pruning: the JPL mask flags
+    # cast shadow only, so sunlit crown pixels often border their own shadow
+    shaded = (L["sunlit"] == 0).astype("float32")
+    shade_n3 = ndimage.convolve(shaded, np.ones((3, 3)), mode="constant") - shaded
+    shade_frac5 = (ndimage.convolve(shaded, np.ones((5, 5)), mode="constant") - shaded) / 24
     base = valid & ~built
     rng = np.random.default_rng(E * 7919 + N + year)   # reproducible per tile
     rows = []
@@ -275,7 +285,8 @@ def _tile_candidates(domain: str, year: int, E: int, N: int, a, polys) -> pd.Dat
                        x_utm=E + c + 0.5, y_utm=N + TILE - r - 0.5, tile=f"{E}_{N}",
                        landcover=LC_NAMES.get(int(L["lc"][r, c]), "none"),
                        chm=float(L["chm"][r, c]), dem=float(L["dem"][r, c]), n_pure=int(pure.sum()),
-                       dist_built_m=float(min(dist_built[r, c], 9999)))
+                       dist_built_m=float(min(dist_built[r, c], 9999)),
+                       shade_n3=int(shade_n3[r, c]), shade_frac5=round(float(shade_frac5[r, c]), 3))
             for k in list(idx) + ["line_idx", "acq_doy", "cos_i", "slope", "aspect",
                                   "solar_zenith", "sunlit"]:
                 rec[k] = float(L[k][r, c])

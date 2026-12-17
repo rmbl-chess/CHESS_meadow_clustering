@@ -52,6 +52,20 @@ NEON AOP spectra extracted at crown footprints for both campaign years. Spectral
 | `dd (2).csv`, `flmd (2).csv` | ESS-DIVE data dictionary + file-level metadata. |
 | `CHESS_2025_Crown_polygons_and_extracted.xml` | FGDC metadata. |
 
+## `raw/ESS-DIVE-Spectra-InSitu-2025/`
+
+In-situ ASD FieldSpec4 spectra, 2025 campaign: Kanaley et al. 2025, ESS-DIVE
+[doi:10.15485/2997555](https://doi.org/10.15485/2997555).
+`code/python/ingest_insitu_spectra.py` downloads it on first run.
+
+- **Folders:** `cp/` contact probe, `lc/` leaf clip, `prx/` proximal plots.
+  Each holds `asd_*/` raw files, `rfl_*/` published reflectance and
+  `metadata_*.csv`.
+- **Published reflectance needs repairs**, which the script applies:
+  - Rows duplicated from the authors' tag glob are dropped.
+  - Series saved under a neighbouring tag are re-matched (sites 1112/1113
+    and the 1115 pure surfaces).
+
 ## Subdirectories
 
 - `raw/` — gitignored; ESS-DIVE working copies.
