@@ -41,7 +41,7 @@ alongside the `pca` / `indices` / `uncertainty` / `qa` products
 | 5. Unmix | add an `unmix` product to `generate_aop_products.py` (cube read per tile) | Hub | `fractions_v1`, `unmix_rmse` |
 | 6. Validate | 2025 meadow plot cover (`Non-vegetated dirt` / `rock` / `NPV`), 2018 Bare / Litter, year-effect bare points; synthetic mixtures | local | validation report |
 
-## Stage 1 rules (r1 → r2, 2026-12-15)
+## Stage 1 rules (r1 → r3, 2026-12-15/16)
 
 - **Inputs:** the staged `indices_v1` / `qa_v1` tiles (or windows of the
   assembled COGs), the CHESS25 CHM, and SDP R3D018 landcover.
@@ -76,6 +76,32 @@ Rules checked and left unchanged:
 - **soil:** median NDVI 0.10–0.14 on rock above 3200 m.
 
 The soil bundle is dominated by alpine talus: 23–42% of sunlit pixels above 3500 m pass, against about 1% below 2900 m. Stratify soil by elevation or geology when pruning, so the low-elevation shale soils aren't swamped.
+
+**r3 (2026-12-16): NPV re-grounded on dead-tree crowns.** Review of the r2 pool found
+that NPV litter was mostly bright rock outcrop.
+
+Ground truth came from 392 mapped standing-dead crowns at 18 sites (2025 tree-mortality
+survey: PICO, ABLA, PSME, PIEN, POTR):
+- 291 sunlit pixels with NDVI ≤ 0.4 and more than half the pixel inside a crown, from 88 crowns
+- CAI does not separate them from the r2 litter: both are about 0.027, so rock here shows a CAI > 0 signature
+- ARVI does separate them, because rock is strongly red-sloped. At matched NDVI (0.20–0.32), dead crowns have ARVI 0.14 and r2 rock-litter has 0.07; the ARVI/NDVI ratio is 0.57 vs 0.22.
+- The 349 2025 meadow plots show no ARVI shift with NPV cover at fixed NDVI (coefficient −0.004 per 100% NPV), while CAI rises with NPV (+0.035). An ARVI floor therefore removes rock without penalizing real litter.
+
+Rule changes:
+
+| Change | Effect |
+|---|---|
+| All NPV rules: ARVI ≥ 0.10 | Keeps 92% of dead-crown pixels and 11% of r2 rock-litter |
+| wood: NDVI ≤ 0.35, CAI ≥ 0.010 (was ≤ 0.30 / ≥ 0.015) | Matches dead-crown 10th/90th percentiles; crown pixels mix in some green |
+| `--dead-crowns`: new subclass `wood_crown` (source `crown`) | Every sunlit pixel with its centre in a crown, NDVI ≤ 0.4, CHM ≥ 2. No 3×3 test: crowns are 2–14 m² |
+
+Effect on 7 rock- and crown-heavy CRBU tiles:
+- litter: 154 → 53 (on rock/bare landcover: 137 → 41)
+- litter_alpine: 100 → 6
+- wood: 19 → 35
+- wood_crown: +16
+
+The crown files are lab data and are not in the repo. Pass the folder of `*_Crowns.shp` files with `--dead-crowns`.
 
 **First test, r1** (8 southern CRBU 2025 tiles):
 

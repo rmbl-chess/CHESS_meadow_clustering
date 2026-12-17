@@ -24,9 +24,11 @@ on 10 CRBU 2025 tiles, 2026-12-15 — see RULES):
            NDVI high for that life form; herb_alpine (>= 3500 m, NDVI >= 0.75)
   soil     NDVI <= 0.12, CAI <= 0.005 (soil/rock CAI <= 0; litter >= 0.015),
            not dark, CHM < 0.5
-  npv      NDVI <= 0.30, CAI >= 0.015, NDLI >= 0; subclasses wood (CHM >= 2,
-           slope <= 40: snags), litter (CHM < 0.5, < 3500 m) and litter_alpine
-           (>= 3500 m: possibly lichen on rock, kept apart for review)
+  npv      NDVI <= 0.30, CAI >= 0.015, NDLI >= 0, ARVI >= 0.10 (r3: rejects
+           red-sloped rock; set from 392 mapped dead-tree crowns); subclasses wood
+           (CHM >= 2, slope <= 40, NDVI <= 0.35: snags), litter (CHM < 0.5, < 3500 m),
+           litter_alpine (>= 3500 m: possibly lichen on rock), and wood_crown
+           (--dead-crowns: sunlit pixels in mapped dead crowns, NDVI <= 0.4)
   water    landcover water, L2 <= 0.4, NDVI <= 0.1 (sunlit not required)
   snow     |NDVI| < 0.1, L2 >= 4, NDWI(860/1240) >= 0.4 (snow is far darker
            at 1240 nm than at 860; rock and roofs have NDWI < 0)
@@ -97,8 +99,19 @@ BUILT = (7, 8)
 FOREST = (1, 2, 11, 12)
 BUILT_BUFFER_M = 15        # roofs, lots and roads cluster around mapped buildings
 TILE = 1000
-RULE_VERSION = "r2-2026-12-15"
+RULE_VERSION = "r3-2026-12-16"
 ALPINE_M = 3500           # above: alpine turf greenness, lichen-on-rock risk
+
+def npv_spectral(L: dict, ndvi_max: float, cai_min: float) -> np.ndarray:
+    return ((L["ndvi"] <= ndvi_max) & (L["cai"] >= cai_min) & (L["ndli"] >= 0)
+            & (L["arvi"] >= 0.10))
+
+
+# dead-tree crowns (--dead-crowns): pixel centre inside a mapped standing-dead crown,
+# sunlit, tall, and low NDVI (the dead part of the crown, not green neighbours)
+CROWN_NDVI_MAX = 0.40
+CROWN_CHM_MIN = 2.0
+
 
 # class -> subclass -> rule. Each rule is a function of the layer dict L
 # (indices by name, qa by name, chm, lc). Thresholds: see module docstring.
@@ -117,13 +130,17 @@ RULES = {
         & (L["chm"] < 0.5) & ~np.isin(L["lc"], (4, 5)),
     },
     "npv": {
-        "wood": lambda L: (L["ndvi"] <= 0.30) & (L["cai"] >= 0.015) & (L["ndli"] >= 0)
+        # ARVI >= 0.10 is the rock filter: red-sloped rock has low ARVI at a given NDVI
+        # (dead crowns 0.14 vs rock-litter 0.07 at NDVI 0.2-0.32). Keeps 92% of
+        # dead-crown pixels and 11% of r2's rock-dominated litter. Meadow plots show no
+        # ARVI shift with NPV cover at fixed NDVI, so real litter is not penalized.
+        "wood": lambda L: npv_spectral(L, 0.35, 0.010)
         & (L["chm"] >= 2) & np.isin(L["lc"], FOREST)    # snags; tall NPV elsewhere = roofs
         & (L["slope"] <= 40),                           # steep "tall" pixels = cliff CHM artifacts
-        "litter": lambda L: (L["ndvi"] <= 0.30) & (L["cai"] >= 0.015) & (L["ndli"] >= 0)
+        "litter": lambda L: npv_spectral(L, 0.30, 0.015)
         & (L["chm"] < 0.5) & ~np.isin(L["lc"], (4, 5)) & (L["dem"] < ALPINE_M),
-        # same indices above treeline are likely lichen-covered rock: kept apart for review
-        "litter_alpine": lambda L: (L["ndvi"] <= 0.30) & (L["cai"] >= 0.015) & (L["ndli"] >= 0)
+        # above treeline the same signature may be lichen-covered rock: kept apart
+        "litter_alpine": lambda L: npv_spectral(L, 0.30, 0.015)
         & (L["chm"] < 0.5) & ~np.isin(L["lc"], (4, 5)) & (L["dem"] >= ALPINE_M),
     },
     "water": {
@@ -247,10 +264,12 @@ def _tile_candidates(domain: str, year: int, E: int, N: int, a, polys) -> pd.Dat
     rng = np.random.default_rng(E * 7919 + N + year)   # reproducible per tile
     rows = []
 
-    def take(mask, cls, sub, source, poly_id, struct):
-        pure = ndimage.binary_erosion(mask, structure=struct, border_value=0)
+    def take(mask, cls, sub, source, poly_id, struct, spacing=None, k=None):
+        # struct None: no 3x3 purity test (crown pixels: the crown polygon is the evidence)
+        pure = mask if struct is None else ndimage.binary_erosion(mask, structure=struct,
+                                                                  border_value=0)
         rr, cc = np.nonzero(pure)
-        for j in thin(rr, cc, a.spacing, a.per_tile, rng):
+        for j in thin(rr, cc, spacing or a.spacing, k or a.per_tile, rng):
             r, c = rr[j], cc[j]
             rec = dict(class_=cls, subclass=sub, source=source, polygon_id=poly_id,
                        x_utm=E + c + 0.5, y_utm=N + TILE - r - 0.5, tile=f"{E}_{N}",
@@ -267,6 +286,16 @@ def _tile_candidates(domain: str, year: int, E: int, N: int, a, polys) -> pd.Dat
             light = sunlit if cls in NEEDS_SUNLIT else (~sunlit if cls in SHADED_ONLY else True)
             for sub, rule in subs.items():
                 take(base & light & rule(L), cls, sub, "rule", -1, STRUCT.get((cls, sub), SQUARE))
+        crowns = [g for g in getattr(a, "_crowns", [])
+                  if g.bounds[2] > E and g.bounds[0] < E + TILE
+                  and g.bounds[3] > N and g.bounds[1] < N + TILE]
+        if crowns:
+            inc = rasterize([(g, 1) for g in crowns], out_shape=(TILE, TILE), fill=0,
+                            dtype="uint8",
+                            transform=rasterio.transform.from_origin(E, N + TILE, 1, 1)) == 1
+            m = (inc & valid & sunlit & (L["ndvi"] <= CROWN_NDVI_MAX)
+                 & (L["chm"] >= CROWN_CHM_MIN))
+            take(m, "npv", "wood_crown", "crown", -1, None, spacing=1, k=10_000)
         if polys:
             shapes = [(g, i + 1) for i, (g, _, _) in enumerate(polys)]
             pid = rasterize(shapes, out_shape=(TILE, TILE), fill=0, dtype="int32",
@@ -297,6 +326,27 @@ def load_polygons(path: Path) -> list:
     return out
 
 
+def load_crowns(paths: list[Path]) -> list:
+    """Dead-tree crown polygons (shapefiles / GeoPackages / folders of *_Crowns.shp), 2D."""
+    import fiona
+    from shapely.geometry import shape
+    from shapely.ops import transform as stransform
+    files = []
+    for p in paths:
+        files += sorted(p.glob("*_Crowns.shp")) if p.is_dir() else [p]
+    out = []
+    for f in files:
+        with fiona.open(f) as src:
+            if "32613" not in str(src.crs):
+                raise SystemExit(f"{f}: crowns must be in EPSG:32613 (got {src.crs})")
+            for ft in src:
+                g = shape(ft["geometry"])
+                if g.geom_type in ("Polygon", "MultiPolygon"):
+                    out.append(stransform(lambda x, y, z=None: (x, y), g))
+    logger.info("%d dead-tree crowns from %d files", len(out), len(files))
+    return out
+
+
 def write_gpkg(df: pd.DataFrame, path: Path) -> None:
     import fiona
     from fiona.crs import CRS
@@ -317,6 +367,7 @@ def write_gpkg(df: pd.DataFrame, path: Path) -> None:
 def run(a: argparse.Namespace) -> int:
     out_dir = Path(a.out_dir); out_dir.mkdir(parents=True, exist_ok=True)
     polys = load_polygons(a.polygons) if a.polygons else []
+    a._crowns = load_crowns(a.dead_crowns) if a.dead_crowns else []
     for dom in a.domains:
         tiles = [tuple(map(int, t.split("_"))) for t in a.tiles] if a.tiles \
             else staged_tiles(dom, a.year)
@@ -363,6 +414,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--per-tile", type=int, default=25, help="max candidates per subclass per tile")
     p.add_argument("--spacing", type=int, default=20, help="min spacing (m) between candidates")
     p.add_argument("--polygons", type=Path, help="review polygons (fields: class, subclass)")
+    p.add_argument("--dead-crowns", type=Path, nargs="+",
+                   help="standing-dead crown polygons (files, or folders of *_Crowns.shp): "
+                        "adds npv/wood_crown candidates (all qualifying pixels)")
     p.add_argument("--out-dir", default="data/derived/endmembers")
     p.add_argument("--workers", type=int, default=6)
     p.add_argument("--log-level", default="INFO")
