@@ -210,11 +210,16 @@ def run_domain(domain: str, a: argparse.Namespace) -> Path | None:
     df.to_parquet(out, index=False)
 
     # alignment check: stage-1 ndvi came from the same reflectance at the same pixel
-    d = (df["ndvi1"] - df["ndvi"]).abs()
+    # Pearson r is dominated by near-zero-denominator pixels (deep shade, water,
+    # negative red) where NDVI explodes and stage 1 clips at the Int16 limit
+    # (+-3.2767), so compare robustly and only where |NDVI| <= 1.
+    ok = df["ndvi1"].abs().le(1) & df["ndvi"].abs().le(1)
+    d = (df.loc[ok, "ndvi1"] - df.loc[ok, "ndvi"]).abs()
     logger.info("Wrote %s: %d of %d candidates (missing %d)", out, len(df),
                 int(pts["tile"].isin(tiles).sum()), int(pts["tile"].isin(tiles).sum() - len(df)))
-    logger.info("  ndvi check |pixel - stage 1|: median %.4f, 99th pct %.4f, r = %.4f",
-                d.median(), d.quantile(0.99), df[["ndvi1", "ndvi"]].corr().iloc[0, 1])
+    logger.info("  ndvi check |pixel - stage 1| (%d points with |NDVI| <= 1): "
+                "within 0.001 %.2f%%, 99.9th pct %.4f, max %.4f", len(d),
+                100 * d.le(0.001).mean(), d.quantile(0.999), d.max())
     return out
 
 
