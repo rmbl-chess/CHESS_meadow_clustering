@@ -22,13 +22,18 @@ Rules (sunlit pixels; thresholds set from index quantiles by landcover class
 on 10 CRBU 2025 tiles, 2026-12-15 — see RULES):
   gv       conifer / deciduous tree / shrub / herb, by landcover + CHM,
            NDVI high for that life form; herb_alpine (>= 3500 m, NDVI >= 0.75)
-  soil     NDVI <= 0.12, CAI <= 0.005 (soil/rock CAI <= 0; litter >= 0.015),
-           not dark, CHM < 0.5
-  npv      NDVI <= 0.30, CAI >= 0.015, NDLI >= 0, ARVI >= 0.10 (r3: rejects
-           red-sloped rock; set from 392 mapped dead-tree crowns); subclasses wood
-           (CHM >= 2, slope <= 40, NDVI <= 0.35: snags), litter (CHM < 0.5, < 3500 m),
-           litter_alpine (>= 3500 m: possibly lichen on rock), and wood_crown
+  soil     (r4) NDVI <= 0.25, ARVI <= 0.05, CAI <= 0, NDLI <= 0.005, not dark,
+           CHM < 0.5; subclasses soil_open (non-bare landcover), soil_bare (rock /
+           bare landcover), soil_alpine (>= 3500 m, any landcover), so the
+           per-tile cap keeps low-elevation soils from being swamped by talus
+  npv      (r4) NDVI <= 0.35, CAI >= 0.010, ARVI >= 0, NDLI >= 0.005 (ground) or
+           >= 0 (wood); subclasses wood (forest, CHM >= 2, slope <= 40: snags),
+           litter (non-bare landcover, CHM < 0.5, < 3500 m), litter_alpine (same,
+           >= 3500 m), lichen_rock (rock / bare landcover: in-situ lichen shares
+           the litter index signature, so kept apart for stage 4), and wood_crown
            (--dead-crowns: sunlit pixels in mapped dead crowns, NDVI <= 0.4)
+           Thresholds from the 2025 in-situ ASD targets (ingest_insitu_spectra.py):
+           bare soil and rock never have CAI > 0 or NDLI > 0.004.
   water    landcover water, L2 <= 0.4, NDVI <= 0.1 (sunlit not required)
   snow     |NDVI| < 0.1, L2 >= 4, NDWI(860/1240) >= 0.4 (snow is far darker
            at 1240 nm than at 860; rock and roofs have NDWI < 0)
@@ -104,12 +109,26 @@ BUILT = (7, 8)
 FOREST = (1, 2, 11, 12)
 BUILT_BUFFER_M = 15        # roofs, lots and roads cluster around mapped buildings
 TILE = 1000
-RULE_VERSION = "r3-2026-12-16"
+RULE_VERSION = "r4-2026-12-17"
 ALPINE_M = 3500           # above: alpine turf greenness, lichen-on-rock risk
 
-def npv_spectral(L: dict, ndvi_max: float, cai_min: float) -> np.ndarray:
-    return ((L["ndvi"] <= ndvi_max) & (L["cai"] >= cai_min) & (L["ndli"] >= 0)
-            & (L["arvi"] >= 0.10))
+# r4 (2026-12-17), from the 2025 in-situ ASD targets (ingest_insitu_spectra.py):
+# - bare soil and rock: CAI <= -0.005 and NDLI <= 0.004 (90th pct), ARVI <= 0.07;
+#   local soils have NDVI 0.14-0.24, so r1-r3's NDVI <= 0.12 kept 0 of 29 soils
+#   (rock only). The r4 soil rule keeps 86% of soils, 94% of rock, no NPV or leaves.
+# - NPV: ARVI is a weak NPV test (litter -0.07..0.29), so r3's ARVI >= 0.10 floor
+#   kept 9% of in-situ litter. CAI + NDLI do the soil/rock rejection instead
+#   (1 of 17 rock targets passes). Lichen shares the litter signature on every
+#   index, so NPV-like pixels on rock landcover are kept apart (lichen_rock).
+def npv_spectral(L: dict, ndvi_max: float, cai_min: float, ndli_min: float) -> np.ndarray:
+    return ((L["ndvi"] <= ndvi_max) & (L["cai"] >= cai_min) & (L["ndli"] >= ndli_min)
+            & (L["arvi"] >= 0))
+
+
+def soil_spectral(L: dict) -> np.ndarray:
+    return ((L["ndvi"] <= 0.25) & (L["arvi"] <= 0.05) & (L["cai"] <= 0) & (L["ndli"] <= 0.005)
+            & (L["l2_norm"] >= 1.0) & (L["chm"] < 0.5) & ~np.isin(L["lc"], (4, 5)))
+
 
 
 # dead-tree crowns (--dead-crowns): pixel centre inside a mapped standing-dead crown,
@@ -131,22 +150,23 @@ RULES = {
         & (L["ndvi"] >= 0.75),
     },
     "soil": {
-        "soil_rock": lambda L: (L["ndvi"] <= 0.12) & (L["cai"] <= 0.005) & (L["l2_norm"] >= 1.0)
-        & (L["chm"] < 0.5) & ~np.isin(L["lc"], (4, 5)),
+        "soil_open": lambda L: soil_spectral(L) & (L["lc"] != 6) & (L["dem"] < ALPINE_M),
+        "soil_bare": lambda L: soil_spectral(L) & (L["lc"] == 6) & (L["dem"] < ALPINE_M),
+        "soil_alpine": lambda L: soil_spectral(L) & (L["dem"] >= ALPINE_M),
     },
     "npv": {
-        # ARVI >= 0.10 is the rock filter: red-sloped rock has low ARVI at a given NDVI
-        # (dead crowns 0.14 vs rock-litter 0.07 at NDVI 0.2-0.32). Keeps 92% of
-        # dead-crown pixels and 11% of r2's rock-dominated litter. Meadow plots show no
-        # ARVI shift with NPV cover at fixed NDVI, so real litter is not penalized.
-        "wood": lambda L: npv_spectral(L, 0.35, 0.010)
+        # wood keeps NDLI >= 0: dead-crown pixels have NDLI 0.003-0.021 (10-90th pct)
+        "wood": lambda L: npv_spectral(L, 0.35, 0.010, 0.0)
         & (L["chm"] >= 2) & np.isin(L["lc"], FOREST)    # snags; tall NPV elsewhere = roofs
         & (L["slope"] <= 40),                           # steep "tall" pixels = cliff CHM artifacts
-        "litter": lambda L: npv_spectral(L, 0.30, 0.015)
-        & (L["chm"] < 0.5) & ~np.isin(L["lc"], (4, 5)) & (L["dem"] < ALPINE_M),
-        # above treeline the same signature may be lichen-covered rock: kept apart
-        "litter_alpine": lambda L: npv_spectral(L, 0.30, 0.015)
-        & (L["chm"] < 0.5) & ~np.isin(L["lc"], (4, 5)) & (L["dem"] >= ALPINE_M),
+        "litter": lambda L: npv_spectral(L, 0.35, 0.010, 0.005)
+        & (L["chm"] < 0.5) & ~np.isin(L["lc"], (4, 5, 6)) & (L["dem"] < ALPINE_M),
+        "litter_alpine": lambda L: npv_spectral(L, 0.35, 0.010, 0.005)
+        & (L["chm"] < 0.5) & ~np.isin(L["lc"], (4, 5, 6)) & (L["dem"] >= ALPINE_M),
+        # bare rock never has CAI > 0 in situ: NPV-like rock pixels are lichen or dry
+        # plant mixtures; stage 4 labels them against the in-situ lichen targets
+        "lichen_rock": lambda L: npv_spectral(L, 0.35, 0.010, 0.005)
+        & (L["chm"] < 0.5) & (L["lc"] == 6),
     },
     "water": {
         "water": lambda L: (L["lc"] == 4) & (L["l2_norm"] <= 0.4) & (L["ndvi"] <= 0.1),

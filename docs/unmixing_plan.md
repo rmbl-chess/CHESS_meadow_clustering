@@ -46,7 +46,7 @@ alongside the `pca` / `indices` / `uncertainty` / `qa` products
 | 5. Unmix | add an `unmix` product to `generate_aop_products.py` (cube read per tile) | Hub | `fractions_v1`, `unmix_rmse` |
 | 6. Validate | (a) unmix the 25 proximal plot spectra vs their field cover (no geolocation or atmosphere error); (b) unmix AOP at the same sites; (c) 2025 meadow plot cover (`Non-vegetated dirt` / `rock` / `NPV`), 2018 Bare / Litter, year-effect bare points; synthetic mixtures | local | validation report |
 
-## Stage 1 rules (r1 → r3, 2026-12-15/16)
+## Stage 1 rules (r1 → r4, 2026-12-15/17)
 
 - **Inputs:** the staged `indices_v1` / `qa_v1` tiles (or windows of the
   assembled COGs), the CHESS25 CHM, and SDP R3D018 landcover.
@@ -108,6 +108,55 @@ Effect on 7 rock- and crown-heavy CRBU tiles:
 
 The crown files are lab data and are not in the repo. Pass the folder of `*_Crowns.shp` files with `--dead-crowns`.
 
+**r4 (2026-12-17): soil and NPV rules re-grounded on the in-situ ASD targets.**
+Stage-1 indices were recomputed from the in-situ target means (NEON 2025 bands).
+
+| In-situ check | Finding |
+|---|---|
+| Local soils | NDVI 0.14–0.24 (10th–90th pct). The r1–r3 soil rule (NDVI ≤ 0.12) kept 0 of 29 soil targets, only rock. This is why the soil pool was talus. |
+| Bare soil and rock | Never CAI > 0 (90th pct −0.005 / −0.012) or NDLI > 0.004. ARVI ≤ 0.07. |
+| NPV | ARVI spans −0.07 to 0.29, so the r3 floor (≥ 0.10) kept 9% of litter and 6% of wood. CAI and NDLI separate NPV from bare ground instead. |
+| Lichen | Overlaps litter on every index (CAI 0.04, ARVI 0.10). It can't be split in stage 1. |
+
+| Rule | r4 | In-situ pass rate (r3 → r4) |
+|---|---|---|
+| soil | NDVI ≤ 0.25, ARVI ≤ 0.05, CAI ≤ 0, NDLI ≤ 0.005 | soil 0 → 86%, rock 88 → 94%, leaf 22 → 0%, NPV 0% |
+| NPV ground | NDVI ≤ 0.35, CAI ≥ 0.010, NDLI ≥ 0.005, ARVI ≥ 0 | litter 9 → 31%, wood 6 → 44%, rock 6 → 6% |
+| NPV wood | as ground, but NDLI ≥ 0 (dead-crown pixels: NDLI 0.003–0.021) | — |
+
+New subclasses:
+- **soil** splits into `soil_open` (non-bare landcover), `soil_bare` (rock/bare
+  landcover) and `soil_alpine` (≥ 3500 m). The per-tile cap then keeps
+  low-elevation soils from being swamped by talus.
+- **NPV litter** excludes rock/bare landcover. NPV-like pixels there become
+  `lichen_rock`, since bare rock never has CAI > 0 in situ. Stage 4 labels them
+  against the in-situ lichen targets.
+
+Effect on the 7-tile r3 test set:
+- **litter:** on rock/bare landcover 41 → 0; on meadow and understory 12 → 79.
+- **lichen_rock:** 110 new.
+- **soil:** 112 → 319 (open 86 / bare 133 / alpine 100). Median NDVI 0.09 → 0.15,
+  which matches the in-situ soils.
+- **wood:** 35 → 41.
+
+Full r4 run, 2025 (CRBU / ALMO / UPTA). GV, shade, snow, water and wood_crown are unchanged from r3.
+
+| Subclass | r3 | r4 | Median NDVI / CAI |
+|---|---|---|---|
+| soil (r3 `soil_rock`) | 8947 / 2044 / 3492 | — | — |
+| soil_open | — | 6742 / 4171 / 2372 | 0.15–0.18 / −0.02 |
+| soil_bare | — | 8536 / 4529 / 2326 | 0.13–0.17 / −0.02 |
+| soil_alpine | — | 4822 / 604 / 3467 | 0.13–0.17 / −0.02 |
+| litter | 1010 / 2297 / 583 | 3843 / 4672 / 1728 | 0.30 / 0.02–0.03 |
+| litter_alpine | 80 / 18 / 477 | 1517 / 248 / 1728 | 0.31 / 0.02 |
+| lichen_rock | — | 1927 / 1154 / 1169 | 0.26–0.29 / 0.02–0.03 |
+| wood | 418 / 3816 / 526 | 737 / 4974 / 837 | 0.27–0.29 / 0.03 |
+
+- 132 tiles were skipped because they fall outside CHM coverage.
+- About 90% of `soil_open` and 70–80% of `litter` are on meadow landcover.
+- ALMO litter includes 233 pixels on irrigated landcover, probably cut hay.
+- Some `litter` sits on evergreen landcover with CHM < 0.5 m (240 / 678 / 228). These are probably canopy gaps; check them in QGIS.
+
 **Shade check (2026-12-17).** Forest candidates almost always border mask-flagged
 shade (within 2 m: wood_crown 100%, wood 93%, conifer 96%), because the JPL mask
 flags only cast shadow. On 1,511 sampled candidates:
@@ -118,8 +167,8 @@ flags only cast shadow. On 1,511 sampled candidates:
 - Shaded pixels have a median L2 of 0.29; NPV candidates have a 10th percentile of 2.6 or more.
 
 So shade adjacency is recorded as `shade_n3` / `shade_frac5`, not filtered.
-Stage 4 tests whether shade-adjacent candidates prune worse. A possible r4 floor
-is L2 ≥ 2.0 for NPV and GV tree candidates.
+Stage 4 tests whether shade-adjacent candidates prune worse. If they do, add a
+brightness floor (L2 ≥ 2.0) for NPV and GV tree candidates. r4 does not include one.
 
 **First test, r1** (8 southern CRBU 2025 tiles):
 
@@ -193,6 +242,9 @@ separates lichen from litter better.
 
 - **Snow:** summer flights leave only aged residual patches (r2 now finds them above 3500 m). Candidates come
   from the high-elevation tiles; a polygon pass may be needed.
+- **Lichen on rock:** a separate endmember, part of soil/rock, or part of NPV?
+  Decide in stage 4 from how `lichen_rock` candidates match the in-situ
+  lichen-on-rock targets and from residuals.
 - **Soil/rock sub-bundles:** add a geology stratifier (shale / granite /
   talus) if one class bundle leaves structured residuals.
 - **NPV vs soil:** the cellulose and lignin features (CAI, NDLI) are weak in
