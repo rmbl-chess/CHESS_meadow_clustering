@@ -41,7 +41,7 @@ alongside the `pca` / `indices` / `uncertainty` / `qa` products
 | 2. Review | QGIS: delete bad points; draw polygons (fields `class`, `subclass`) for NPV, snow and water types; rerun stage 1 with `--polygons` | team | reviewed GeoPackage |
 | 3. Spectra | `code/python/extract_endmember_spectra.py`: pixel + 3×3 mean, 3×3 spectral-angle purity; reads each 500×500 store block once | Hub | `data/derived/endmembers/endmember_spectra_<D>_<Y>.parquet` |
 | 3b. In-situ | `code/python/ingest_insitu_spectra.py`: download, QC, average replicates, map targets to classes, resample to NEON 2025 bands | local | `data/derived/endmembers/insitu_*` |
-| 3c. Bridge | AOP 3×3 vs proximal plot means at the 25 sites → per-band gain / offset, ground → AOP | Hub | bridge CSV |
+| 3c. Bridge | `code/python/fit_insitu_bridge.py`: AOP plot-footprint mean vs proximal plot spectrum at the 25 sites → per-band gain (no offset); hybrid litter set | local | `insitu_bridge_<Y>.csv`, `insitu_litter_hybrid_<Y>.csv` |
 | 4. Library | label each candidate by nearest in-situ material (spectral angle, 400–2300 nm); flag cross-class matches; prune per class within in-situ material strata (EAR / MASA / CoB) | local | endmember library CSV, versioned |
 | 5. Unmix | add an `unmix` product to `generate_aop_products.py` (cube read per tile) | Hub | `fractions_v1`, `unmix_rmse` |
 | 6. Validate | (a) unmix the 25 proximal plot spectra vs their field cover (no geolocation or atmosphere error); (b) unmix AOP at the same sites; (c) 2025 meadow plot cover (`Non-vegetated dirt` / `rock` / `NPV`), 2018 Bare / Litter, year-effect bare points; synthetic mixtures | local | validation report |
@@ -246,7 +246,110 @@ Outputs, in `data/derived/endmembers/`:
 - Fix with the next PCA refit: drop the fill bands.
 - The "~2 nm 2018 wavelength drift" also comes from the rounded CSVs. The exact store centres differ by 0.32 nm at most.
 
-Next: cluster review page, then EAR / MASA / CoB on accepted clusters.
+## Stage 4b: cluster review (2026-12-17)
+
+`code/python/build_cluster_review.py` (page template: `code/python/review/cluster_review.html`).
+
+```bash
+python code/python/build_cluster_review.py build      # -> data/derived/endmembers/review/index.html
+python code/python/build_cluster_review.py apply cluster_decisions_*.csv
+```
+
+- **`build`:** writes a local static page, with no server; open `index.html` in a browser. For each of the 549 clusters it shows:
+  - size, elevation, landcover, purity, in-situ match and ambiguous share
+  - p10–p90 spectra against the 3 nearest in-situ targets, optionally scaled to the cluster median
+  - true-colour chips (41 m, 640/550/460 nm, fixed stretch) for 5 core exemplars (nearest the centroid) and 3 edge exemplars (farthest)
+  - The chips come from the 2025 AOP store and are resumable. Locally they take about 8 s each per thread.
+- **Decisions:** accept / reject / unsure, plus optional relabel and note, with keyboard shortcuts.
+  - They save in the browser's localStorage and export as CSV, one file per reviewer.
+  - Import merges CSVs, keeping the newer decision per cluster.
+  - "Sort: ambiguous share" puts the clusters where the two in-situ tests disagree first.
+- **`apply`:** merges any number of decision CSVs (newest per cluster wins) into `endmember_review_<Y>.parquet`, adding `review_decision`, `review_relabel`, `review_note` and `review_keep` (= `auto_keep` and accepted).
+
+**Review outcome (2026-12-18, one reviewer, all 549 clusters):**
+- 399 accepted, 74 rejected, 76 unsure. The rejection notes repeat two themes: shadow mixed in, and soil mixed with talus. Both are candidates for automated filters.
+- Relabels (for example `deciduous_tree` → shrub) are stored in `review_relabel`, not yet applied to `class`.
+- All 75 litter clusters were left unsure: brown litter and brown soil look the same in 1 m true colour.
+
+**Litter is kept by spectrum, not by review** (`apply --purity-subclasses`, default `litter litter_alpine`):
+- **Not soil:** litter CAI never overlaps accepted soil (litter p10 0.015, soil p90 −0.006). The 2000–2290 nm test calls no litter candidate mineral.
+- **The real risk is green mixed in.** NDVI can't measure it: in-situ litter has NDVI 0.16–0.39 (p10–p90), the same range as the image litter (0.26–0.34).
+- **Purity test:** two band depths that dead material lacks:
+  - chlorophyll: 640–700 nm, against a 550–750 nm continuum
+  - liquid water: 1150–1220 nm, against a 1080–1265 nm continuum
+  - Each is scaled from 0 (median in-situ litter: 0.090, 0.010) to 1 (median accepted herb: 0.906, 0.145).
+  - A candidate is kept when both are ≤ `--litter-gv-max` (0.10), and its cluster wasn't rejected.
+- **Result:** 3,916 of 12,668 litter candidates kept: 3,243 litter and 673 litter_alpine. Alpine litter is thin, which is expected because dead alpine material decomposes fast.
+  - Full-spectrum angle to the nearest field litter is 2.40° for kept candidates and 2.80° for removed ones.
+
+## Stage 3c: ground → AOP bridge (2026-12-18)
+
+`code/python/fit_insitu_bridge.py` pairs the 25 proximal plot spectra with the mean AOP spectrum of each plot's footprint pixels (2–28 pixels). The pixels come from the ESS-DIVE 2025 site extraction, so no S3 reads are needed.
+
+- **Gain only.** Across plots, AOP vs ground r² is ≤ 0.21 in every band: the plots span a narrow reflectance range, and footprint and geolocation error dominate. An offset can't be fitted.
+- **Median AOP / ground ratio** (smoothed with a 9-band running median): 0.80 at 450 nm, 0.86 at 550 nm, 0.88 at 670 nm, and 0.98–1.05 from 750 to 2290 nm.
+  - The NIR and SWIR 90% bootstrap intervals include 1; the visible intervals exclude it.
+- **The visible gain is canopy shading, not radiometry.** Applying the bridge moves flat surfaces away from the image candidates (angle to the 25 nearest kept candidates):
+
+| In-situ targets | Raw | Bridged |
+|---|---|---|
+| soil, contact probe (n=26) | 1.38° | 1.67° |
+| soil, proximal (n=3) | 1.11° | 1.57° |
+| litter, contact probe (n=21) | 2.40° | 2.52° |
+| litter, proximal (n=2) | 2.89° | 2.45° |
+| litter, leaf clip (n=12) | 10.09° | 9.51° |
+
+  - So in-situ material spectra are already on the AOP scale, within about 1.5–2.5°.
+  - Use the bridge only to put proximal **plot** spectra on the AOP scale, for stage 6a validation.
+- **Hybrid litter set:** `insitu_litter_hybrid_2025.csv` holds the 23 contact-probe and proximal litter targets, unbridged, with their match angles.
+  - Leaf-clip items are excluded: single lab-measured leaves are about 10° from any image litter.
+  - These go into the stage-5 hybrid library arm alongside the 3,916 image litter candidates.
+
+Next: EAR / MASA / CoB on `review_keep` candidates.
+
+## Dryland-shrub endmember (2026-12-18, test; not yet in the library)
+
+**Product definition (user decision):** the GV fraction is **live leaf** fraction. Some shortfall against field live cover, which counts the whole canopy outline including stems, is expected and acceptable in shrub stands.
+
+**Group:** *Artemisia tridentata*, *A. cana*, *Chrysothamnus viscidiflorus*, *C. depressus*, *Ericameria nauseosa*, *Purshia tridentata*.
+- They have similar leaves and canopy architecture, co-occur, and can't be told apart heads-up (*Artemisia* vs *Chrysothamnus*), so they're treated as one class.
+- Herbaceous *Artemisia* (*A. frigida*, *A. dracunculus*, *A. campestris*) are excluded.
+- **Current library gap:** stage 1's `shrub` rule needs NDVI ≥ 0.85, and these shrubs sit at 0.30–0.45. AOP sage crown pixels are about 20° from the nearest GV bundle median; other shrub crowns are 3.7°.
+
+**Test:** an exploratory MESMA on the 349 2025 meadow plots.
+- **Library:** one GV + one NPV + one soil endmember from the per-(domain, subclass) medians of `review_keep` pixels, with shade implicit.
+- **Fit:** NNLS on 420–2290 nm without water or fill bands; GV fraction is shade-normalized.
+- **Comparison:** GV fraction against field live cover. The leaf share is read from the Theil–Sen slope of the error against field dryland-shrub cover: a perfect live-leaf map under-reads by cover × (1 − leaf share).
+- **Code:** the scripts were throwaway, outside the repo. Re-implement them with the sub-bundle.
+- **Dryland endmember:** a forced fourth endmember.
+  - **Image source:** the median of 17 2025 crown footprints (*Artemisia* 13, *Purshia* 4).
+  - **In-situ source:** the mean of 3 sunlit proximal canopies (T0164 and T0177 *Artemisia*, T0179 *Chrysothamnus*).
+
+| Dryland endmember used | Source | Implied leaf share (90% CI) | Bias, no dryland shrub | Bias, 1–20% | Bias, > 20% | Median abs error |
+|---|---|---|---|---|---|---|
+| nowhere (current) | – | 0.38 (0.21–0.55) | +0.036 | −0.08 | −0.23 | 0.113 |
+| everywhere | image crowns | 0.78 (0.60–0.96) | +0.059 | +0.05 | −0.05 | 0.107 |
+| map classes ≥ 10% dryland shrub | image crowns | 0.72 (0.53–0.90) | +0.050 | −0.01 | −0.085 | 0.106 |
+| map classes ≥ 10% dryland shrub | in-situ canopy | 0.44 (0.28–0.62) | +0.037 | −0.07 | −0.23 | 0.111 |
+
+- **Without the endmember:** dryland shrubs are modelled as herb + litter, with low fit error. The missing leaf goes to NPV: estimated NPV is about 0.5 in heavy-sage plots, against 0.15–0.30 in the field. This is a model-selection problem: fit error can't tell the explanations apart, so **adding the endmember as a regular GV option barely helps**. It wins in only 9–14% of sage plots.
+- **Stratum:** the 2025 class maps (`{D}_class_3m_v1.tif`, majority over the plot footprint). It includes classes whose training plots average ≥ 10% dryland-shrub cover (`class_taxon_lists.csv`): the *Artemisia* and *Purshia* shrub classes, MD01–MD06, MD08, MD09, MD13, MD17 and MD18.
+  - It catches 19 of 25 plots with > 20% dryland shrub, and also takes in 60 of 273 plots with none.
+  - A sage-only stratum caught 8 of 14 heavy-sage plots. A strict sage stratum (≥ 15%) caught 2.
+- **The in-situ canopies don't help.** The 2 sage canopies are 13° from the crown pixels. The image endmember leads.
+- **Caveats:**
+  - Only 25 plots have > 20% dryland shrub.
+  - The 1 m² plots are compared with AOP footprints of 2–28 pixels, so the median absolute error is about 0.11 in every group.
+  - The plots were classifier training data, so map capture elsewhere will be lower.
+  - The crown-median endmember includes interspace and stems. Counting it as 100% GV flatters the 0.72 leaf share; the true share is probably between the two estimates.
+
+**Plan:**
+1. **Library:** add a `dryland_shrub` GV sub-bundle, used as a forced fourth endmember only in the dryland-shrub stratum. Use the 17-crown median until the drone-derived endmember exists.
+2. **Drone digitizing:** heads-up polygons with a single `dryland_shrub` label (no species), at sites in MD13, MD05, MD03, MD01, MD18 and MD02 across all three domains. The digitized cover gives:
+   - **Per-AOP-pixel cover:** regress pixel spectra on cover and extrapolate to 100%, for a canopy-pure endmember.
+   - **A direct dryland-shrub cover or presence model from AOP spectra:** this replaces the class-based stratum.
+   - **A held-out half of the sites:** pixel-level validation.
+3. **Canopy-to-leaf:** whatever conversion is left after the endmember is canopy-pure is a documented choice, not a fitted value.
 
 ## In-situ spectra (2025)
 
