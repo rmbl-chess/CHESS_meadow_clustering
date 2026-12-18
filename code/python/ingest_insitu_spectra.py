@@ -25,7 +25,7 @@ Steps:
   4. Map targets to unmixing classes (rule table below; override with
      --overrides CSV: target_id, class, subclass).
   5. Resample target means to the NEON 2025 bands (Gaussian SRF from
-     data/raw/ESS-DIVE-Spectra/wavelengths_2025.csv). Bands the ASD mode does
+     data/small_reference/neon_aop_2025_wavelengths.csv). Bands the ASD mode does
      not cover come out NaN.
 
 The ASD splice steps at 1000 / 1800 nm are < 0.3% (checked on all spectra), so
@@ -57,7 +57,10 @@ PACKAGES = {  # ESS-DIVE object ids, package version of 2026-03-27
     "prx": "ess-dive-517ee695b6073c9-20250807T184514766",
 }
 RAW = Path("data/raw/ESS-DIVE-Spectra-InSitu-2025")
-NEON_WL = Path("data/raw/ESS-DIVE-Spectra/wavelengths_2025.csv")
+# Exact band centres / FWHM from the AOP store. Not the ESS-DIVE wavelengths_2025.csv:
+# it stores um to 3 significant figures, so SWIR centres are rounded to 10 nm
+# (errors up to +-5 nm, neighbouring bands sharing a centre).
+NEON_WL = Path("data/small_reference/neon_aop_2025_wavelengths.csv")
 PCA = Path("data/derived/aop_classifier_pca.csv")
 OUT = Path("data/derived/endmembers")
 WATER = [(1343, 1449), (1804, 1970)]   # the authors' bad-band windows
@@ -242,7 +245,7 @@ def main() -> None:
         means.append(np.nanmean(S[idx], 0) if len(idx) > 1 else S[idx[0]])
     M = np.vstack(means)
     nw = pd.read_csv(NEON_WL)
-    c_nm, f_nm = nw.center_wavelength.values * 1000, nw.fwhm.values * 1000
+    c_nm, f_nm = nw.wavelength_nm.values, nw.fwhm_nm.values
     W = srf_matrix(wl, c_nm, f_nm)
     R = np.where(np.isnan(M), 0, M) @ np.nan_to_num(W).T
     cover = (~np.isnan(M)).astype(float) @ np.nan_to_num(W).T   # weight on measured wavelengths

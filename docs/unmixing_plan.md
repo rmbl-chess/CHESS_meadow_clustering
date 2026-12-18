@@ -202,6 +202,52 @@ brightness floor (L2 ≥ 2.0) for NPV and GV tree candidates. r4 does not includ
 - **Resume:** finished tiles are skipped and an in-progress tile is redone. Delete `endmember_spectra_<D>_2025_parts/` after rerunning stage 1, because parts are keyed by tile only.
 - `--classes` drops classes (for example `shade_check`, 21k points) if time is short.
 
+## Stage 4a: automated pruning (2026-12-17)
+
+`code/python/prune_endmember_candidates.py` runs locally in about 15 s. Inputs are the stage-3 spectra; the endmember spectrum is the candidate pixel.
+
+**Bands:** 400–2400 nm, minus the water windows, minus NEON's bad-band fill. The store holds −0.01 in every pixel at 384–399, 1360–1405, 1801–1966 and 2452–2512 nm. The script detects these from the data. 343 library bands remain; 321 are used for the in-situ match, which stops at 2290 nm.
+
+| Flag | Rule |
+|---|---|
+| `qc_neg` | > 5% of library bands below −0.005 (not water) |
+| `outlier` | spectral angle to the domain × subclass median > median + 3 MAD |
+| `impure` | 3×3 purity angle > median + 3 MAD (not `wood_crown`) |
+| `conflict` | the full-spectrum in-situ match is the wrong family, AND (NPV and soil) the SWIR-2 match is too |
+| `insitu_ambiguous` | only one of the two matches is the wrong family. These are kept and reported per cluster. |
+
+`auto_keep` = no flag and not `shade_check`. The kept candidates are clustered per domain × subclass (PCA 10 + k-means, k ≤ 15).
+
+**In-situ matching: the debugging record**
+
+The first version showed every candidate about 7.7° from its nearest in-situ target, whatever its class. That was not an AOP vs ASD offset:
+1. **Fill bands (the cause).** 1951–1966 nm hold −0.01 but sit outside the 1800–1950 water window, so they entered every angle. SWIR-2 alone differed by 14° for every class; from 1970 nm it is 1.6°. With fill bands dropped, candidates sit 2–4° from their nearest target. The in-situ targets also differ from each other by 4–14° within a class.
+2. **Rounded wavelengths (a real bug, small effect).** `data/raw/ESS-DIVE-Spectra/wavelengths_2025.csv` stores µm to 3 significant figures. Above 1000 nm, band centres are rounded to 10 nm: errors up to ±5 nm, and neighbouring bands share a centre. The in-situ ingest now resamples to the exact store centres and FWHM (`data/small_reference/neon_aop_2025_wavelengths.csv`). Angles changed by < 0.1°, in-situ index values by at most 0.013. The r4 rule pass rates are unchanged.
+
+With the fix, the full-spectrum match is coherent: GV → GV about 100%, soil → mineral about 90%, NPV → NPV or lichen 90–95%. The SWIR-2 absorption-depth match (continuum-removed, 2000–2290 nm) is kept as a second opinion, because each test misfires where the other is strong:
+- **Soils with a little green** (NDVI 0.17, CAI −0.013) match in-situ litter on the full spectrum, by about 0.4°. SWIR-2 says mineral for 95% of them.
+- **ALMO dry wood** matches soil on the full spectrum. SWIR-2 says NPV for 96% of it.
+- **The SWIR-2 match is not valid for GV.** Conifers match in-situ litter or wood: there are no conifer canopy targets.
+
+**Result** (2025, 3 domains): 165,225 candidates → 132,952 `auto_keep` in 549 clusters.
+- Most flags are `outlier` and `impure` (3–8% per subclass).
+- `conflict` removes 0–1% of soil and no NPV.
+- `insitu_ambiguous` marks 10–22% of soil and 10% of ALMO wood. Its share per cluster is in the cluster table, so review can drop whole ambiguous clusters.
+
+Outputs, in `data/derived/endmembers/`:
+- `endmember_prune_2025.parquet` (per candidate)
+- `endmember_clusters_2025.csv` (per cluster, with 5 exemplar point ids)
+- `endmember_cluster_spectra_2025.parquet` (cluster p10 / p50 / p90)
+
+**Classifier side effect, not fixed (classifier on hold).** The 348-band classifier set includes 7 constant fill bands: 384–399 and 1956–1966 nm.
+- After L2 normalisation they carry −0.01/brightness.
+- PC11 and PC12 put about 35% of their squared loading on them.
+- 2018 fills the same bands, so this adds no year artifact. It does put an inverse-brightness signal into PCs 11–12 through bands with no real data.
+- Fix with the next PCA refit: drop the fill bands.
+- The "~2 nm 2018 wavelength drift" also comes from the rounded CSVs. The exact store centres differ by 0.32 nm at most.
+
+Next: cluster review page, then EAR / MASA / CoB on accepted clusters.
+
 ## In-situ spectra (2025)
 
 **Source:** Kanaley et al. 2025, ESS-DIVE

@@ -47,7 +47,7 @@ NEON AOP spectra extracted at crown footprints for both campaign years. Spectral
 | `site_extraction_spectra_2018 (1).csv` | Per-crown extracted spectra, 2018. |
 | `site_extraction_spectra_2025 (1).csv` | Per-crown extracted spectra, 2025. |
 | `wavelengths_2018.csv` | Band → wavelength table for 2018 spectra. |
-| `wavelengths_2025.csv` | Band → wavelength table for 2025 spectra. |
+| `wavelengths_2025.csv` | Band → wavelength table for 2025 spectra. **Rounded:** µm to 3 significant figures, so SWIR centres are off by up to ±5 nm. Use `small_reference/neon_aop_2025_wavelengths.csv` (exact centres and FWHM from the AOP store) for any wavelength-based work. |
 | `CHESS_2025_crowns (1).geojson` | 2025 crown polygons (matches the 2018 GeoJSON in the veg-2018 dir). |
 | `dd (2).csv`, `flmd (2).csv` | ESS-DIVE data dictionary + file-level metadata. |
 | `CHESS_2025_Crown_polygons_and_extracted.xml` | FGDC metadata. |
@@ -71,6 +71,7 @@ In-situ ASD FieldSpec4 spectra, 2025 campaign: Kanaley et al. 2025, ESS-DIVE
 - `raw/` — gitignored; ESS-DIVE working copies.
 - `derived/` — gitignored; outputs from `code/` scripts (combined cover table, joined vegetation–spectrum dataset).
 - `small_reference/` — committed; small canonical inputs (taxonomy crosswalk, AOI polygons).
+  - `neon_aop_2025_wavelengths.csv` — exact 2025 AOP band centres and FWHM (nm), read from the icechunk store. All three domains are identical; 2018 is within 0.32 nm.
   - `class_ecosystem_crosswalk.csv` — the NatureServe **curation sheet** for the review round: one row per meadow class, pre-filled with the top-1 draft community; reviewers fill `decision` (accept / replace / reject), the `curated_*` columns, and `notes`. Curated results get wired into `19`/`06`/`10` once the round closes.
 
 ## To do

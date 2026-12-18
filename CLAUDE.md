@@ -79,4 +79,5 @@ for f in code/joint/*.R;  do Rscript "$f"; done   # phase 3 — joint
 - **NatureServe crosswalk is a draft.** `natureserve_candidates.csv` holds top-3 per class; the curated `class_ecosystem_crosswalk.csv` + wiring the recognized community + G-rank into `19`/`06`/`10` is pending. `10` currently surfaces only the top-1 draft on the map for review.
 - A shrub-targeted inference run is planned (sampling-priority pixels are meadow-biased via the R3D018 class-3 filter).
 - ESS-DIVE DOIs + 2018↔2025 site crosswalk still pending in `data/README.md`.
-- 2018 wavelength drift (~2 nm) is handled by nearest-index match; resample only if a band-specific artifact shows up.
+- 2018 vs 2025 band centres differ by ≤ 0.32 nm (exact, from the AOP store). The earlier "~2 nm drift" came from the ESS-DIVE `wavelengths_*.csv`, which round SWIR centres to 10 nm; use `data/small_reference/neon_aop_2025_wavelengths.csv` for wavelength lookups.
+- The 348-band classifier set includes 7 constant NEON fill bands (−0.01 at 384–399 and 1956–1966 nm); PCs 11–12 load ~35% on them. Drop them at the next PCA refit (see `docs/unmixing_plan.md`, stage 4a).
