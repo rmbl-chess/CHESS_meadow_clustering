@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drone labelling — unmixing validation</title>
+<style>
+  :root { --bg:#f6f6f4; --panel:#fff; --ink:#1d1d1b; --mute:#6b6b66; --line:#e2e1dc; --acc:#1f5fa8; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.4 system-ui, -apple-system, sans-serif; color:var(--ink); background:var(--bg); }
+  header { display:flex; gap:14px; align-items:center; flex-wrap:wrap; padding:10px 16px; background:var(--panel); border-bottom:1px solid var(--line); position:sticky; top:0; z-index:5; }
+  header h1 { font-size:16px; margin:0 8px 0 0; }
+  .tabs button { border:1px solid var(--line); background:#fff; padding:5px 10px; cursor:pointer; font:inherit; }
+  .tabs button.on { background:var(--acc); color:#fff; border-color:var(--acc); }
+  .tabs button:first-child { border-radius:6px 0 0 6px; } .tabs button:last-child { border-radius:0 6px 6px 0; }
+  header input[type=text] { width:80px; padding:4px 6px; font:inherit; }
+  header .btn { padding:5px 10px; border:1px solid var(--line); border-radius:6px; background:#fff; cursor:pointer; font:inherit; }
+  #progress { margin-left:auto; color:var(--mute); }
+  main { display:grid; grid-template-columns: 250px minmax(520px, 640px) 1fr; gap:14px; padding:14px 16px; }
+  #list { background:var(--panel); border:1px solid var(--line); border-radius:8px; max-height:calc(100vh - 90px); overflow:auto; }
+  #list div { padding:5px 10px; border-bottom:1px solid var(--line); cursor:pointer; display:flex; justify-content:space-between; gap:6px; font-size:13px; }
+  #list div.cur { background:#e8f0fa; }
+  #list .st { color:var(--mute); font-size:12px; }
+  #list .done::before { content:"● "; color:#2e8b57; } #list .part::before { content:"◐ "; color:#c48a00; } #list .todo::before { content:"○ "; color:#aaa; }
+  #view { position:relative; }
+  #stage { position:relative; width:100%; aspect-ratio:1; background:#222; border-radius:8px; overflow:hidden; }
+  #stage img { position:absolute; inset:0; width:100%; height:100%; image-rendering:auto; }
+  #stage svg { position:absolute; inset:0; width:100%; height:100%; }
+  #side { display:flex; flex-direction:column; gap:12px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px 14px; }
+  .card h2 { font-size:12px; letter-spacing:.06em; text-transform:uppercase; color:var(--mute); margin:0 0 8px; }
+  #loupe { width:240px; height:240px; border-radius:6px; background:#222; display:block; image-rendering:pixelated; }
+  .keys { display:grid; grid-template-columns: 28px 1fr; gap:4px 8px; align-items:center; }
+  .keys kbd { display:inline-block; text-align:center; min-width:22px; padding:1px 5px; border:1px solid #bbb; border-bottom-width:2px; border-radius:4px; background:#fafafa; font:12px ui-monospace, monospace; }
+  .sw { display:inline-block; width:10px; height:10px; border-radius:50%; margin-right:6px; vertical-align:middle; }
+  .info td { padding:1px 10px 1px 0; } .info td:first-child { color:var(--mute); }
+  .hint { color:var(--mute); font-size:12px; }
+  textarea { width:100%; min-height:44px; font:inherit; }
+  .counts span { display:inline-block; margin-right:10px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Drone labelling</h1>
+  <div class="tabs" id="tabs">
+    <button data-m="cell">A · Cells</button><button data-m="pixel">B · Pixels</button><button data-m="cell-qa">QA cells</button><button data-m="pixel-qa">QA pixels</button>
+  </div>
+  <label>Reviewer <input type="text" id="reviewer" placeholder="initials"></label>
+  <button class="btn" id="export">Export CSV</button>
+  <label class="btn">Import CSV <input type="file" id="import" accept=".csv" multiple hidden></label>
+  <span id="progress"></span>
+</header>
+<main>
+  <div id="list"></div>
+  <div id="view">
+    <div id="stage"><img id="img" alt=""><svg id="ov" viewBox="0 0 500 500" preserveAspectRatio="none"></svg></div>
+    <p class="hint" id="viewhint"></p>
+  </div>
+  <div id="side">
+    <div class="card"><h2>Labels</h2><div class="keys" id="keys"></div></div>
+    <div class="card" id="loupecard"><h2>Loupe (1.2 m around the point)</h2><canvas id="loupe" width="240" height="240"></canvas></div>
+    <div class="card"><h2>Item</h2><table class="info" id="info"></table><div class="counts" id="counts"></div>
+      <div id="notewrap"><p class="hint" style="margin:8px 0 4px">Note</p><textarea id="note"></textarea></div></div>
+    <div class="card hint" id="help"></div>
+  </div>
+</main>
+<script src="data.js"></script>
+<script>
+(() => {
+  const D = window.DRONE_DATA;
+  const KEY = "drone_review_2025";
+  const COL = { gv:"#2e9d3a", dryland_shrub:"#7a8fb8", npv:"#c9a23a", soil:"#a0522d", rock:"#9a9a9a", shadow:"#222", other:"#d23cd2",
+                soil_dark:"#5a3a22", soil_mid:"#8b5a2b", soil_light:"#d2b48c", gravel_talus:"#8c8c8c", rock_outcrop:"#bdbdbd",
+                litter:"#c9a23a", wood:"#7b4f2c", mixed:"#e08ab0", reject:"#d23c3c" };
+  const NAMES = { gv:"green veg (herb, forb, other shrub, tree)", dryland_shrub:"dryland shrub (sage / rabbitbrush / bitterbrush, live)",
+                  npv:"NPV (litter, standing dead, wood)", soil:"soil (fine, < ~5 cm)", rock:"rock / gravel (clasts ≳ 5 cm)",
+                  shadow:"shadow (material unclear)", other:"other (water, snow, built)",
+                  soil_dark:"soil — dark", soil_mid:"soil — mid", soil_light:"soil — light", gravel_talus:"gravel / talus",
+                  rock_outcrop:"rock outcrop", litter:"litter", wood:"wood", mixed:"mixed (no single material ≥ ~80%)", reject:"reject (misregistered, veg, unclear)" };
+  const PTS = []; for (const dy of [...D.point_offsets].reverse()) for (const dx of D.point_offsets) PTS.push([dx, dy]);
+  const PX = D.chip_px / (2 * D.chip_half);           // chip px per metre
+  const store = JSON.parse(localStorage.getItem(KEY) || '{"labels":{},"reviewer":""}');
+  const save = () => localStorage.setItem(KEY, JSON.stringify(store));
+  let mode = "cell", idx = 0, pt = 0, layer = "rgb";
+
+  const items = () => {
+    const isCell = mode.startsWith("cell"), qa = mode.endsWith("-qa");
+    const arr = isCell ? D.cells : D.pixels;
+    return qa ? arr.filter(r => r.qa) : arr;
+  };
+  const idOf = r => r.cell_id || r.pixel_id;
+  const passOf = () => mode.endsWith("-qa") ? "qa" : "main";
+  const taskOf = () => mode.startsWith("cell") ? "cell" : "pixel";
+  const bucket = () => { const p = passOf(), t = taskOf(); store.labels[p] ??= {}; store.labels[p][t] ??= {}; return store.labels[p][t]; };
+  const rec = r => bucket()[idOf(r)] ??= { points:{}, label:null, note:"", saved_at:null };
+  const status = r => {
+    const b = bucket()[idOf(r)]; if (!b) return "todo";
+    if (taskOf() === "pixel") return b.label ? "done" : "todo";
+    const n = Object.keys(b.points).length; return n >= PTS.length ? "done" : n ? "part" : "todo";
+  };
+  const labelSet = () => taskOf() === "cell" ? D.cell_labels : D.pixel_labels;
+
+  function renderTabs() { document.querySelectorAll("#tabs button").forEach(b => b.classList.toggle("on", b.dataset.m === mode)); }
+  function renderList() {
+    const L = document.getElementById("list"); L.innerHTML = "";
+    items().forEach((r, i) => {
+      const d = document.createElement("div"); if (i === idx) d.className = "cur";
+      d.innerHTML = `<span class="${status(r)}">${idOf(r)} · ${r.site}</span><span class="st">${r.stratum || ("vis q" + r.vis_q)}</span>`;
+      d.onclick = () => { idx = i; pt = firstOpen(); render(); };
+      L.appendChild(d);
+    });
+    const cur = L.children[idx]; if (cur) cur.scrollIntoView({ block:"nearest" });
+  }
+  function renderKeys() {
+    const K = document.getElementById("keys"); K.innerHTML = "";
+    for (const [k, v] of Object.entries(labelSet())) K.insertAdjacentHTML("beforeend", `<kbd>${k}</kbd><span><span class="sw" style="background:${COL[v]}"></span>${NAMES[v]}</span>`);
+  }
+  function firstOpen() {
+    const r = items()[idx]; if (!r || taskOf() !== "cell") return 0;
+    const b = bucket()[idOf(r)]; if (!b) return 0;
+    for (let i = 0; i < PTS.length; i++) if (!(i in b.points)) return i; return PTS.length - 1;
+  }
+  const toPx = (dx, dy) => [(D.chip_half + dx) * PX, (D.chip_half - dy) * PX];
+
+  function renderStage() {
+    const r = items()[idx]; const img = document.getElementById("img"); const ov = document.getElementById("ov");
+    if (!r) { img.removeAttribute("src"); ov.innerHTML = ""; return; }
+    img.src = `chips/${r.chip}_${layer}.jpg`;
+    const b = bucket()[idOf(r)] || { points:{} };
+    let s = "";
+    const line = (x0, y0, x1, y1, c, w, op = 1) => `<line x1="${x0}" y1="${y0}" x2="${x1}" y2="${y1}" stroke="${c}" stroke-width="${w}" opacity="${op}"/>`;
+    if (taskOf() === "cell") {
+      const [a0] = toPx(-1.5, 0), [a1] = toPx(1.5, 0);
+      s += `<rect x="${a0}" y="${a0}" width="${a1 - a0}" height="${a1 - a0}" fill="none" stroke="#fff" stroke-width="2" opacity=".85"/>`;
+      for (const g of [-0.5, 0.5]) { const [gx] = toPx(g, 0); s += line(gx, a0, gx, a1, "#fff", 1, .35) + line(a0, gx, a1, gx, "#fff", 1, .35); }
+      PTS.forEach(([dx, dy], i) => {
+        const [x, y] = toPx(dx, dy); const lab = b.points[i];
+        if (i === pt) {
+          s += `<circle cx="${x}" cy="${y}" r="11" fill="none" stroke="#ff0" stroke-width="2.5"/>`;
+          s += line(x - 22, y, x - 13, y, "#ff0", 2) + line(x + 13, y, x + 22, y, "#ff0", 2) + line(x, y - 22, x, y - 13, "#ff0", 2) + line(x, y + 13, x, y + 22, "#ff0", 2);
+        } else if (lab) {
+          s += `<circle cx="${x}" cy="${y}" r="7" fill="none" stroke="${COL[lab]}" stroke-width="3"/><circle cx="${x}" cy="${y}" r="9.5" fill="none" stroke="#fff" stroke-width="1" opacity=".8"/>`;
+        } else {
+          s += `<circle cx="${x}" cy="${y}" r="7" fill="none" stroke="#fff" stroke-width="1.5" opacity=".9"/>`;
+        }
+      });
+    } else {
+      const [p0] = toPx(-0.5, 0), [p1] = toPx(0.5, 0), [c0] = toPx(-1.5, 0), [c1] = toPx(1.5, 0);
+      s += `<rect x="${c0}" y="${c0}" width="${c1 - c0}" height="${c1 - c0}" fill="none" stroke="#fff" stroke-width="1" stroke-dasharray="6 6" opacity=".5"/>`;
+      s += `<rect x="${p0}" y="${p0}" width="${p1 - p0}" height="${p1 - p0}" fill="none" stroke="#f0f" stroke-width="2.5"/>`;
+      if (b.label) s += `<rect x="6" y="6" width="16" height="16" fill="${COL[b.label]}" stroke="#fff"/>`;
+    }
+    ov.innerHTML = s;
+    img.onload = renderLoupe;
+    if (img.complete) renderLoupe();
+  }
+  function renderLoupe() {
+    const card = document.getElementById("loupecard"); card.style.display = taskOf() === "cell" ? "" : "none";
+    if (taskOf() !== "cell") return;
+    const img = document.getElementById("img"), c = document.getElementById("loupe").getContext("2d");
+    const [x, y] = toPx(...PTS[pt]); const h = 0.6 * PX;
+    c.imageSmoothingEnabled = false; c.fillStyle = "#222"; c.fillRect(0, 0, 240, 240);
+    try { c.drawImage(img, x - h, y - h, 2 * h, 2 * h, 0, 0, 240, 240); } catch (e) {}
+    c.strokeStyle = "#ff0"; c.lineWidth = 2;
+    c.beginPath(); c.moveTo(120, 100); c.lineTo(120, 112); c.moveTo(120, 128); c.lineTo(120, 140);
+    c.moveTo(100, 120); c.lineTo(112, 120); c.moveTo(128, 120); c.lineTo(140, 120); c.stroke();
+  }
+  function renderInfo() {
+    const r = items()[idx]; const T = document.getElementById("info"); T.innerHTML = "";
+    if (!r) return;
+    const f = (v, d = 2) => v == null ? "–" : (typeof v === "number" ? v.toFixed(d) : v);
+    const rows = [["id", idOf(r)], ["site", `${r.site} (${r.domain})`], ["stratum", r.stratum || `brightness quintile ${r.vis_q}`],
+                  ["x, y (EPSG:32613)", `<a href="#" id="copyxy">${r.x}, ${r.y}</a>`]];
+    if (r.site_number != null) rows.push(["field plot", `${r.site_number}: GV ${f(r.field_gv,0)} · NPV ${f(r.field_npv,0)} · soil ${f(r.field_soil,0)} · rock ${f(r.field_rock,0)} · dryland ${f(r.field_dryland_shrub,0)} %`]);
+    if (taskOf() === "cell") rows.push(["drone prescreen", `green ${f(r.green3)} · shadow ${f(r.shadow3)} · shrub cover (CHM) ${f(r.shrub3)} · AOP NDVI ${f(r.ndvi3)}`]);
+    else rows.push(["prescreen", `AOP NDVI ${f(r.ndvi)} · vis refl ${f(r.vis,3)} · drone green ${f(r.green1)} · height above ground ${f(r.rel1)} m`]);
+    T.innerHTML = rows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("");
+    document.getElementById("copyxy").onclick = e => { e.preventDefault(); navigator.clipboard?.writeText(`${r.x}, ${r.y}`); };
+    const b = bucket()[idOf(r)];
+    const C = document.getElementById("counts"); C.innerHTML = "";
+    if (taskOf() === "cell" && b) {
+      const n = {}; Object.values(b.points).forEach(l => n[l] = (n[l] || 0) + 1);
+      C.innerHTML = Object.entries(n).map(([k, v]) => `<span><span class="sw" style="background:${COL[k]}"></span>${k} ${v}</span>`).join("");
+    }
+    document.getElementById("notewrap").style.display = "";
+    document.getElementById("note").value = b?.note || "";
+  }
+  function renderProgress() {
+    const it = items(); const d = it.filter(r => status(r) === "done").length;
+    document.getElementById("progress").textContent = `${d} / ${it.length} done (${mode})`;
+    document.getElementById("viewhint").textContent = taskOf() === "cell"
+      ? `Point ${pt + 1} / ${PTS.length}. White box = 3×3 m cell (faint lines = AOP 1 m pixels). Label what is under the point centre.`
+      : "Magenta box = the 1 m AOP pixel; dashed = 3×3 m. Label the material filling the magenta box.";
+    document.getElementById("help").innerHTML = (taskOf() === "cell"
+      ? "<b>Keys:</b> label 1–7 (advances) · ← → move point · Backspace undo · j / k next / previous cell · n next unfinished · c toggle RGB / CHM (0–1.5 m)."
+      : "<b>Keys:</b> label 0–8 (advances) · j / k next / previous · n next unlabelled · c toggle RGB / CHM.")
+      + " Labels save in this browser; Export CSV when done (or at breaks). QA tabs repeat 10% of items blind.";
+  }
+  function render() { renderTabs(); renderKeys(); renderStage(); renderInfo(); renderProgress(); renderList(); }
+
+  function nextOpen(from) {
+    const it = items();
+    for (let k = 1; k <= it.length; k++) { const i = (from + k) % it.length; if (status(it[i]) !== "done") return i; }
+    return from;
+  }
+  function setLabel(lab) {
+    const r = items()[idx]; if (!r) return; const b = rec(r);
+    b.saved_at = new Date().toISOString(); b.reviewer = store.reviewer;
+    if (taskOf() === "cell") {
+      b.points[pt] = lab;
+      const open = PTS.findIndex((_, i) => !(i in b.points));
+      if (open < 0) { save(); idx = nextOpen(idx); pt = firstOpen(); }
+      else pt = PTS.findIndex((_, i) => i > pt && !(i in b.points)) >= 0 ? PTS.findIndex((_, i) => i > pt && !(i in b.points)) : open;
+    } else { b.label = lab; save(); idx = nextOpen(idx); }
+    save(); render();
+  }
+
+  document.addEventListener("keydown", e => {
+    if (["INPUT", "TEXTAREA"].includes(e.target.tagName)) return;
+    const L = labelSet();
+    if (L[e.key]) { setLabel(L[e.key]); e.preventDefault(); return; }
+    const it = items();
+    switch (e.key) {
+      case "ArrowRight": pt = Math.min(PTS.length - 1, pt + 1); break;
+      case "ArrowLeft": pt = Math.max(0, pt - 1); break;
+      case "Backspace": { const r = it[idx]; const b = r && bucket()[idOf(r)];
+        if (taskOf() === "cell" && b) { pt = Math.max(0, pt - (pt in b.points ? 0 : 1)); delete b.points[pt]; }
+        else if (b) b.label = null; save(); break; }
+      case "j": idx = Math.min(it.length - 1, idx + 1); pt = firstOpen(); break;
+      case "k": idx = Math.max(0, idx - 1); pt = firstOpen(); break;
+      case "n": idx = nextOpen(idx); pt = firstOpen(); break;
+      case "c": layer = layer === "rgb" ? "chm" : "rgb"; break;
+      default: return;
+    }
+    e.preventDefault(); render();
+  });
+  document.getElementById("note").addEventListener("input", e => {
+    const r = items()[idx]; if (!r) return; const b = rec(r); b.note = e.target.value; b.saved_at = new Date().toISOString(); save();
+  });
+  document.querySelectorAll("#tabs button").forEach(b => b.onclick = () => { mode = b.dataset.m; idx = 0; pt = firstOpen(); render(); });
+  const rv = document.getElementById("reviewer"); rv.value = store.reviewer || "";
+  rv.oninput = () => { store.reviewer = rv.value.trim(); save(); };
+
+  const csvq = v => { v = v == null ? "" : String(v); return /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v; };
+  document.getElementById("export").onclick = () => {
+    const rows = [["task", "pass", "item_id", "point", "label", "note", "reviewer", "saved_at"]];
+    for (const [p, tasks] of Object.entries(store.labels)) for (const [t, recs] of Object.entries(tasks)) for (const [id, b] of Object.entries(recs)) {
+      if (t === "cell") for (const [i, l] of Object.entries(b.points)) rows.push([t, p, id, i, l, b.note, b.reviewer || store.reviewer, b.saved_at]);
+      else if (b.label) rows.push([t, p, id, -1, b.label, b.note, b.reviewer || store.reviewer, b.saved_at]);
+    }
+    const blob = new Blob([rows.map(r => r.map(csvq).join(",")).join("\n") + "\n"], { type:"text/csv" });
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob);
+    a.download = `drone_labels_2025_${store.reviewer || "anon"}_${new Date().toISOString().slice(0, 10)}.csv`; a.click();
+  };
+  function parseCSV(t) {
+    const out = []; let row = [], f = "", q = false;
+    for (let i = 0; i < t.length; i++) { const ch = t[i];
+      if (q) { if (ch === '"') { if (t[i + 1] === '"') { f += '"'; i++; } else q = false; } else f += ch; }
+      else if (ch === '"') q = true; else if (ch === ",") { row.push(f); f = ""; }
+      else if (ch === "\n") { row.push(f); out.push(row); row = []; f = ""; } else if (ch !== "\r") f += ch; }
+    if (f || row.length) { row.push(f); out.push(row); } return out;
+  }
+  document.getElementById("import").onchange = async e => {
+    for (const file of e.target.files) {
+      const [h, ...rows] = parseCSV(await file.text()); const c = Object.fromEntries(h.map((k, i) => [k, i]));
+      for (const r of rows) { if (r.length < h.length) continue;
+        const p = r[c.pass], t = r[c.task], id = r[c.item_id];
+        store.labels[p] ??= {}; store.labels[p][t] ??= {};
+        const b = store.labels[p][t][id] ??= { points:{}, label:null, note:"", saved_at:null };
+        if (b.saved_at && b.saved_at > r[c.saved_at] && (t !== "cell" || r[c.point] in b.points)) continue;
+        if (t === "cell") b.points[r[c.point]] = r[c.label]; else b.label = r[c.label];
+        b.note = r[c.note] || b.note; b.reviewer = r[c.reviewer]; b.saved_at = r[c.saved_at] > (b.saved_at || "") ? r[c.saved_at] : b.saved_at;
+      }
+    }
+    save(); render(); e.target.value = "";
+  };
+  render();
+})();
+</script>
+</body>
+</html>

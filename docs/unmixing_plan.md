@@ -43,6 +43,8 @@ alongside the `pca` / `indices` / `uncertainty` / `qa` products
 | 3b. In-situ | `code/python/ingest_insitu_spectra.py`: download, QC, average replicates, map targets to classes, resample to NEON 2025 bands | local | `data/derived/endmembers/insitu_*` |
 | 3c. Bridge | `code/python/fit_insitu_bridge.py`: AOP plot-footprint mean vs proximal plot spectrum at the 25 sites → per-band gain (no offset); hybrid litter set | local | `insitu_bridge_<Y>.csv`, `insitu_litter_hybrid_<Y>.csv` |
 | 4. Library | label each candidate by nearest in-situ material (spectral angle, 400–2300 nm); flag cross-class matches; prune per class within in-situ material strata (EAR / MASA / CoB) | local | endmember library CSV, versioned |
+| 4c. Bundles | `code/python/build_endmember_library.py`: VIPER EAR / MASA / CoB per domain × subclass, greedy coverage selection | local | `endmember_library_<Y>.csv` |
+| 4d. Linked year | `code/python/link_endmember_library.py`: 2025 kept candidates re-read in another year (2018 CRBU); consistent pairs → that year's pool; pooling test | Hub for `extract`, local otherwise | `endmember_review_2018.parquet`, `endmember_library_2018.csv`, `endmember_pooling_2018.csv` |
 | 5. Unmix | add an `unmix` product to `generate_aop_products.py` (cube read per tile) | Hub | `fractions_v1`, `unmix_rmse` |
 | 6. Validate | (a) unmix the 25 proximal plot spectra vs their field cover (no geolocation or atmosphere error); (b) unmix AOP at the same sites; (c) 2025 meadow plot cover (`Non-vegetated dirt` / `rock` / `NPV`), 2018 Bare / Litter, year-effect bare points; synthetic mixtures | local | validation report |
 
@@ -305,7 +307,51 @@ python code/python/build_cluster_review.py apply cluster_decisions_*.csv
   - Leaf-clip items are excluded: single lab-measured leaves are about 10° from any image litter.
   - These go into the stage-5 hybrid library arm alongside the 3,916 image litter candidates.
 
-Next: EAR / MASA / CoB on `review_keep` candidates.
+## Stage 4c: bundle pruning (2026-12-19)
+
+`code/python/build_endmember_library.py` runs locally in about 20 s.
+
+- **Pools:** domain × subclass of `review_keep` candidates, after the review relabels (deciduous_tree and herb_alpine → `shrub`; soil_alpine and soil_bare → `rock`). Each pool is sampled to 2,000, stratified by stage-4a cluster.
+- **Model:** the VIPER two-endmember model, x ≈ f·e + shade, with 0.2 ≤ f ≤ 1.05.
+  - EAR = mean RMSE to the pool
+  - MASA = mean spectral angle
+  - in-CoB = pool spectra modelled at RMSE ≤ 0.015
+  - out-CoB = share of other-class spectra in the domain modelled
+- **Selection:** greedy coverage. Candidates with out-CoB > 2% are excluded. Each pick covers the most not-yet-covered pool spectra (ties go to the lowest EAR). It stops at 15, at 95% coverage, or when a pick adds < 1%.
+- **Dryland shrub:** the median of 17 crown footprints (13 *Artemisia*, 4 *Purshia*), flagged `stratum_only`.
+- **Not pruned:** the hybrid in-situ litter arm, which goes into stage 5 as is.
+
+**RMSE threshold:**
+- At 0.025, GV pools collapse to 1–2 spectra, and soil bundles model 15–20% of CRBU/UPTA NPV.
+- At 0.010, soil pools hit the 15-spectrum cap at 55–80% coverage.
+- 0.015 is the default.
+
+**Result:** 261 endmembers. Coverage is the median of pool coverages.
+
+| Class | ALMO | CRBU | UPTA | Coverage (min–median) |
+|---|---|---|---|---|
+| GV | 21 | 16 | 12 | 0.89–0.97 |
+| NPV | 23 | 27 | 19 | 0.83–0.95 |
+| Soil + rock | 43 | 46 | 36 | 0.84–0.91 |
+| Snow | 3 | 4 | 5 | 0.95–0.96 |
+| Water | 1 | 2 | 2 | 0.97–0.98 |
+
+- Soil is the most diverse class at every threshold.
+- The per-class counts are above the plan's 5–15. Bundle NNLS handles this; exhaustive MESMA (about 16 × 23 × 43 models per pixel) would need a further cut, which stage 5 decides.
+
+**First check, bundle NNLS on the 349 meadow plots:**
+
+| Comparison | GV bias | NPV bias | Soil bias |
+|---|---|---|---|
+| Field, non-dryland plots | +0.06 | +0.03 | −0.10 |
+| Drone, 60 plot cells | +0.03 | +0.15 | −0.18 |
+
+- Against field, NPV is better than with the one-per-class MESMA (+0.09). Soil is still missing.
+
+Outputs:
+- `endmember_library_2025.csv`
+- `endmember_library_metrics_2025.parquet` (every sampled candidate)
+- `endmember_library_2025_pools.csv` (per pool: k, coverage, and the share of other classes the bundle models)
 
 ## Dryland-shrub endmember (2026-12-18, test; not yet in the library)
 
@@ -345,11 +391,111 @@ Next: EAR / MASA / CoB on `review_keep` candidates.
 
 **Plan:**
 1. **Library:** add a `dryland_shrub` GV sub-bundle, used as a forced fourth endmember only in the dryland-shrub stratum. Use the 17-crown median until the drone-derived endmember exists.
-2. **Drone digitizing:** heads-up polygons with a single `dryland_shrub` label (no species), at sites in MD13, MD05, MD03, MD01, MD18 and MD02 across all three domains. The digitized cover gives:
+2. **Drone labelling:** done by point intercept instead of polygons. The 30 dryland-shrub cells in Task A carry a `dryland_shrub` label, with no species (see "Drone labelling" below). The digitized cover gives:
    - **Per-AOP-pixel cover:** regress pixel spectra on cover and extrapolate to 100%, for a canopy-pure endmember.
    - **A direct dryland-shrub cover or presence model from AOP spectra:** this replaces the class-based stratum.
    - **A held-out half of the sites:** pixel-level validation.
 3. **Canopy-to-leaf:** whatever conversion is left after the endmember is canopy-pure is a documented choice, not a fitted value.
+
+## Stage 4d: linked 2018 library (2026-12-19, built; extraction pending)
+
+**Why linked:** 2018 CRBU gets its own library, because the 2018↔2025 offset is mostly real greenness and phenology. Applying the 2018→2025 correction and the 2025 library would push canopy differences into the fractions. Instead of a fresh stage 1–4b pass with no in-situ or drone support for 2018, the 2025 review is transferred pixel by pixel.
+
+`code/python/link_endmember_library.py`:
+
+| Step | What it does |
+|---|---|
+| `points` | Every 2025 CRBU `review_keep` candidate: 52,736 points in 1,914 blocks, with the 2025 spectra embedded so the Hub needs only this file (116 MB). `--max-blocks N` keeps the bandwidth-limited greedy subsample (the first local design: 250 blocks, 9,728 points, 18%). |
+| `extract` | Reads 2018 at those pixels, one bounding-box read per 500 × 500 block. Resumable, with retries. Per point: the centre pixel, the 3 × 3 mean, neighbourhood heterogeneity, and the angle from the 2025 spectrum to each of the nine 2018 pixels around it. `--shift DY,DX` re-reads 2018 offset by whole pixels. **Run on the Hub:** locally the virtual store gave about 19 MB/s on 2026-12-18 but about 0.4 MB/s on 2026-12-20. |
+| `link` | Logs a co-registration check first: on heterogeneous 2025 neighbourhoods, which of the nine 2018 offsets best matches the 2025 spectrum. A systematic net share beyond about ±0.15 toward one side means a whole-pixel misregistration; rerun `extract --shift`. Then for each pair: spectral angle, log brightness ratio, NDVI in both years. `linked_keep` = 2018 valid, angle ≤ the subclass median + 2 MAD (capped at 8°), and \|log ratio\| ≤ 0.4. The cut is per subclass because the paired angle includes 1 m geolocation error between flights. It writes `endmember_review_2018.parquet` and `endmember_spectra_CRBU_2018.parquet` in the stage-4c layout. |
+| `build_endmember_library.py --year 2018 --domains CRBU --no-dryland` | Prunes 2018 unchanged (same RMSE and coverage rules). |
+| `dryland` | 2018 at the 4 CRBU 2025 dryland crowns (shrubs persist) plus the 3 2018 *Artemisia* crowns → a 2018 `dryland_shrub` median, with its angle to the 2025 CRBU median. |
+| `pool` | The pooling test (below) → `endmember_pooling_2018.csv`. |
+
+**Pooling test.** Hypothesis: the stable classes can share one bundle across years: soil, rock, conifer, water, lichen_rock and wood. Herb, shrub, litter and snow are expected to differ. For each subclass, using linked pairs that pass `linked_keep`:
+- **Cross-year CoB:** the share of each year's pool modelled by each year's bundle (2-endmember model, RMSE ≤ 0.015, 0.2 ≤ f ≤ 1.05).
+  - A subclass is `poolable` when using the other year's bundle loses ≤ 0.05 coverage in both directions.
+- **Radiometric check:** the per-band median ratio 2018/2025 on linked pairs whose 3 × 3 neighbourhood is homogeneous in both years (`sa3_mean` ≤ 2°, about the 2025 p75), so misregistration can't bias it (visible, NIR, SWIR-1, SWIR-2). It should be about 1 for stable materials if the "radiometric null" from the year-effect work holds at 1 m.
+- **The `linked_keep` share per subclass is itself a result.** A low share for herb or snow is expected. A low share for rock or conifer means geolocation or BRDF differences, not material change.
+
+**If pooling passes:**
+- Use one shared mineral, conifer and water bundle for both years: the union of both years' picks, re-pruned.
+- Keep per-year GV-herb, shrub, NPV-litter and snow bundles.
+- A shared mineral bundle keeps the soil/NPV split from moving between years for library reasons alone, which matters for a 2018→2025 change product.
+
+**Bandwidth review (2026-12-21).** The first design was shaped by local S3 limits. Changed for the Hub run:
+- **Link every candidate, not 18%.** The 250-block subsample gave 2018 pools of ~400 per subclass against 2025 pools of up to 2,000. Pool size changes what pruning picks, which would confound the pooling test. It also clustered the 2018 sample spatially in the densest blocks.
+- **Check co-registration instead of absorbing it.** The per-subclass angle cut assumed 1 m misregistration is random. A systematic whole-pixel shift would instead bias every pair, and is cheap to detect from the 3 × 3 already read.
+- **Homogeneous pairs for the radiometric ratio.** The smoke test's SWIR-2 darkening (0.84–0.94 on ~12 pairs) could be edge mixing; the homogeneous subset rules that out.
+
+**Results:** pending the Hub `extract`.
+
+## NPV / soil bias and soil diversity (2026-12-18, exploratory)
+
+**Finding:** on meadow plots, NPV is overestimated by +0.09 and soil underestimated by −0.11 on average; GV is fine (+0.02, r 0.77). Field cover is top-down and non-overlapping and sums to 100%, so it compares directly with shade-normalized fractions.
+- **It's soil turned into NPV.** Where the field records no soil, NPV is accurate. On plots with ≥ 10% field soil, the median plot gets only 17% of its soil detected as soil.
+- **Ruled out:**
+  - the unmixing method: synthetic mixtures of kept pixels at field fractions recover soil within +0.01 (r 0.88)
+  - geolocation: proximal plot spectra show the same bias
+  - library granularity: 92 soil-cluster medians instead of 9 subclass medians
+  - context bundles, darkened soils, and the choice of NPV subclass
+- **Where it's worst:** detection falls with green cover, not canopy height. It's worst in CRBU and UPTA.
+- **In-situ soils:**
+  - 40 of the 47 in-situ soil and rock spectra have a near-twin among the image candidates (≤ 1.5°).
+  - Three dark, organic-rich soils (T0016, T0087, T0089; visible reflectance 0.04–0.05) have no image analogue (5–9°). Image soils bottom out at about 0.09 (p5).
+  - **Stage 1 r4 excludes these soils:** their NDVI is 0.27–0.33 and ARVI 0.10–0.19, both inflated because red reflectance is so low; T0087/T0089 also have NDLI 0.02.
+  - Added as endmembers, these three nearly black spectra act as shade substitutes and become a catch-all (picked in 62% of plots, soil r 0.13).
+  - The other 41 in-situ soils halve both biases (NPV +0.04, soil −0.06) but lower soil r to 0.46.
+- **Implications:**
+  - The image soil pool is too narrow: dark shale soils and the talus–gravel–soil continuum are missing.
+  - Pruning is insensitive to the bias, so it can proceed independently.
+  - Validate on GV and on total non-green (NPV + soil). Flag the NPV/soil split in vegetated pixels as low confidence until the drone labelling is done.
+  - In-situ dark soils stay out of the library.
+
+## Drone labelling (2026-12-18)
+
+**Data:** `code/python/build_drone_review.py` uses the 18 Mavic 3M sites from 2025, with RGB at about 2.5 cm and CHM at 5 cm (Google Drive `CHESS/Data/UAS_Mosaics`). Multispectral is not used yet.
+- **Coverage:** 424 ha in all three domains. The footprints contain all 349 meadow plots and all 178 shrub crowns from 2025.
+- **Timing:** each drone flight is within ±4 days of the AOP flight, except Schofield Park (+8 days).
+
+**`prepare`: registration.**
+- Drone RGB is box-averaged onto the AOP 1 m grid at 0.25 m shifts out to ±4 m, then refined at 0.125 m.
+- The best shift maximizes the correlation of brightness and excess green with AOP true colour.
+- All 18 sites: drone = AOP + 1.25 to 2.25 m E and 0.1 to 1.0 m S, improving the match at every site (r 0.24–0.71 → 0.38–0.79). The offset is consistent across sites, which suggests a datum difference. Visual checks at Snodgrass and OneMileUpper line up.
+- **CHM caveats:** the ground level isn't 0 at many sites (bare meadow reads 0.3–0.7 m), so filters use height above the local 9 × 9 m minimum. SpringCreek and AlmontSouth CHM mosaics have a few corrupt tiles (LZW decode errors).
+- Every drone read applies the shift.
+- `prepare` also writes 1 m summaries per site: drone green fraction, shadow fraction, CHM p90, the fraction of shrub-height cells (0.15–2 m), and AOP NDVI and true colour.
+
+**`sample`: Task A, point-intercept cells.**
+- Cells are 3 × 3 m and aligned to the AOP grid. Each has 5 × 5 points at 0.6 m spacing.
+- Labels: GV, dryland shrub, NPV, soil (fine, < about 5 cm), rock or gravel (clasts ≳ 5 cm, the smallest reliably visible), shadow, other. The field protocol's 1 cm² rock threshold can't be resolved at 2.5 cm, so drone rock is a coarse-clast class.
+- Strata:
+
+| Stratum | Cells | Purpose |
+|---|---|---|
+| Field plots with ≥ 20% soil + rock | 20 | drone vs field vs AOP: field-call check |
+| Field plots with ≥ 25% NPV | 10 | same |
+| Field plots with ≤ 15% soil + NPV | 10 | same |
+| Mixed meadow (AOP NDVI 0.3–0.7, drone non-green 0.3–0.8, CHM < 0.5 m) | 25 | where soil turns into NPV |
+| Dryland shrub: 10 plots with ≥ 20% field dryland-shrub cover, 10 with 1–19%, and 10 off-plot cells in dryland map classes with the highest CHM shrub cover | 30 | dryland-shrub cover regression and stratifier. The drone CHM smooths small shrubs away and its ground level is off by 0.3–0.7 m at some sites, so the cover gradient comes from the field plots |
+| Random, filling sites with the fewest cells first; ≥ 4 per site | 25+ | unbiased check |
+
+**`sample`: Task B, substrate pixels.**
+- About 360 AOP 1 m pixels drawn from footprint pixels with AOP NDVI < 0.4, drone green < 0.1, CHM p90 < 0.3 m and shadow < 0.3. The stage 1 soil rules aren't applied, so dark organic soils are eligible.
+- Stratified by domain × AOP visible-brightness quintile.
+- Labels: soil dark / mid / light, gravel or talus, rock outcrop, litter, wood, mixed, reject.
+
+**`build`:** 5 × 5 m RGB and CHM chips at 1 cm per pixel, and a static page (`data/derived/drone_review/index.html`) with keyboard labelling, a loupe, CSV export and import, and blind QA passes on 10% of items.
+
+**`apply`:** writes per-cell point fractions (including shadow-free fractions, with field cover for plot cells) and per-pixel labels.
+
+**Next:**
+- extract AOP spectra for the labelled pixels and cells (the 3 × 3 mean for cells)
+- substrate sub-bundles from the Task B labels
+- re-run the NPV/soil and dryland-shrub tests against the drone fractions
+- decide whether to report soil and rock separately or merged as "mineral substrate"
+
+Human time: about 60–75 min for Task A (3,000 points), 30–40 min for Task B, and about 20 min for QA.
 
 ## In-situ spectra (2025)
 

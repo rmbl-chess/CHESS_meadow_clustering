@@ -1,0 +1,675 @@
+#!/usr/bin/env python
+"""
+build_drone_review.py — drone (Mavic 3M RGB + CHM, 2025) labelling for the
+unmixing validation and the substrate / dryland-shrub endmembers
+(docs/unmixing_plan.md, "Drone labelling").
+
+  prepare  per drone site: register the drone mosaic to the 2025 AOP 1 m grid
+           and summarise the drone at 1 m on that grid
+             sites/<site>.npz   AOP RGB + NDVI, footprint mask, drone green /
+                                shadow fractions, CHM p90 and shrub-height
+                                fraction, all on the AOP grid
+             sites.csv          per-site shift (drone = AOP + offset) and fit
+  sample   the two designs, from the site summaries
+             cells.csv          Task A: 3x3 m AOP-aligned cells for point
+                                intercept (5x5 points, 0.6 m spacing)
+             pixels.csv         Task B: 1 m AOP pixels of bare substrate / NPV
+  build    chips (RGB and CHM, 5x5 m at 1 cm per pixel, registered) + page
+             index.html, data.js, chips/
+  apply    exported label CSVs -> results
+             drone_cells_<Y>.csv   per-cell point fractions (+ field cover for
+                                   plot-centred cells)
+             drone_pixels_<Y>.csv  per-pixel substrate / NPV labels
+
+Registration: drone RGB is box-averaged onto the AOP 1 m grid at a range of
+sub-metre shifts (0.25 m steps to +-4 m, then 0.125 m); the shift with the
+highest correlation of brightness and excess-green (2G-R-B)/(R+G+B) between
+drone and AOP true colour wins. The offset is applied to every drone read, so
+chips line up with the AOP pixels they validate. CHM and RGB come from the same
+photogrammetry and share it.
+
+Drone summaries are prescreen heuristics, not labels: green = excess green >
+0.05 at 12.5 cm, shadow = brightness < 0.35 x site median, shrub height =
+0.15-2 m.
+
+  python code/python/build_drone_review.py prepare --workers 4
+  python code/python/build_drone_review.py sample
+  python code/python/build_drone_review.py build
+  python code/python/build_drone_review.py apply drone_labels_*.csv
+
+Required packages: rasterio shapely icechunk xarray numpy pandas scipy pillow
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import logging
+import shutil
+import sqlite3
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from extract_year_effect_spectra import open_aop_store  # noqa: E402
+
+logger = logging.getLogger("build_drone_review")
+
+UAS = Path("/Users/ian/Library/CloudStorage/GoogleDrive-ibreckhe@gmail.com/My Drive/"
+           "BreckheimerLab2025/Projects/CHESS/Data/UAS_Mosaics")
+TEMPLATE = Path(__file__).resolve().parent / "review" / "drone_review.html"
+Q = 8                    # drone sub-cells per AOP metre for summaries (12.5 cm)
+QREG = 4                 # registration grid (25 cm)
+MAX_SHIFT_M = 4.0
+MARGIN = 6               # metres of AOP read beyond the footprint bounds
+CHIP_HALF = 2.5          # chip half-width (m): 3 m cell / 1 m pixel + context
+CHIP_PX = 500            # chip size: 1 cm per pixel
+POINT_OFFSETS = (-1.2, -0.6, 0.0, 0.6, 1.2)
+GREEN_EXG = 0.05
+SHADOW_REL = 0.35
+SHRUB_H = (0.15, 2.0)
+DRYLAND_TAXA = ["Artemisia tridentata", "Artemisia cana", "Chrysothamnus viscidiflorus",
+                "Chrysothamnus depressus", "Ericameria nauseosa", "Purshia tridentata"]
+CELL_LABELS = {"1": "gv", "2": "dryland_shrub", "3": "npv", "4": "soil", "5": "rock",
+               "6": "shadow", "7": "other"}
+PIXEL_LABELS = {"1": "soil_dark", "2": "soil_mid", "3": "soil_light", "4": "gravel_talus",
+                "5": "rock_outcrop", "6": "litter", "7": "wood", "8": "mixed", "0": "reject"}
+
+
+# ---------------------------------------------------------------- inputs
+
+def footprint(site: str):
+    import shapely
+    f = UAS / "masks" / f"{site}_UAS_mask.gpkg"
+    con = sqlite3.connect(f"file:{f}?mode=ro", uri=True)
+    try:
+        t, col, srs = con.execute("select table_name, column_name, srs_id "
+                                  "from gpkg_geometry_columns").fetchone()
+        blobs = [r[0] for r in con.execute(f'select "{col}" from "{t}"')]
+    finally:
+        con.close()
+    if srs != 32613:
+        raise ValueError(f"{f}: srs {srs}, expected 32613")
+    env = {0: 0, 1: 32, 2: 48, 3: 48, 4: 64}
+    return shapely.union_all([shapely.from_wkb(bytes(b[8 + env[(b[3] >> 1) & 7]:])) for b in blobs])
+
+
+def drone_file(site: str, kind: str) -> Path:
+    tag = {"rgb": "rgb", "chm": "CHM"}[kind]
+    hits = glob.glob(str(UAS / kind.upper() / f"{site}_*_{tag}.tif"))
+    if len(hits) != 1:
+        raise FileNotFoundError(f"{site} {kind}: {hits}")
+    return Path(hits[0])
+
+
+def sites() -> list[str]:
+    return sorted(Path(p).name.replace("_UAS_mask.gpkg", "")
+                  for p in glob.glob(str(UAS / "masks" / "*_UAS_mask.gpkg")))
+
+
+def site_domain(site_poly, x: pd.DataFrame) -> str | None:
+    import shapely
+    inside = shapely.contains_xy(site_poly, x.x_utm.to_numpy(), x.y_utm.to_numpy())
+    return x.domain[inside].mode().iat[0] if inside.any() else None
+
+
+def read_drone(path: Path, x0: float, ytop: float, w_m: int, h_m: int, q: int,
+               offset: tuple[float, float] = (0.0, 0.0), resampling="average") -> np.ndarray:
+    """Drone raster on the box [x0, x0 + w_m] x [ytop - h_m, ytop] (AOP coordinates),
+    q cells per metre, shifted by the registration offset."""
+    import rasterio
+    from rasterio.enums import Resampling
+    from rasterio.windows import from_bounds
+    ox, oy = offset
+    with rasterio.open(path) as r:
+        win = from_bounds(x0 + ox, ytop - h_m + oy, x0 + w_m + ox, ytop + oy, r.transform)
+        a = r.read(window=win, out_shape=(r.count, h_m * q, w_m * q), boundless=True,
+                   fill_value=r.nodata if r.nodata is not None else 0,
+                   resampling=getattr(Resampling, resampling))
+    if a.shape[0] == 4:                       # RGBA mosaics: alpha = valid, RGB = 0 elsewhere
+        a = np.where(a[3] > 0, a[:3], 0).astype(a.dtype)
+    return a
+
+
+# ---------------------------------------------------------------- prepare
+
+def exg(rgb: np.ndarray) -> np.ndarray:
+    rgb = rgb.astype(np.float32)
+    s = rgb.sum(0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(s > 0, (2 * rgb[1] - rgb[0] - rgb[2]) / s, np.nan)
+
+
+def block(a: np.ndarray, q: int) -> np.ndarray:
+    """(..., H*q, W*q) -> (..., H, W, q*q)"""
+    *lead, hq, wq = a.shape
+    h, w = hq // q, wq // q
+    return a.reshape(*lead, h, q, w, q).swapaxes(-3, -2).reshape(*lead, h, w, q * q)
+
+
+def register(aop_rgb: np.ndarray, drone: np.ndarray, valid: np.ndarray, q: int,
+             steps: range, base: tuple[int, int] = (0, 0)) -> tuple[np.ndarray, tuple[int, int]]:
+    """Correlation of AOP vs shifted+averaged drone features over a grid of shifts
+    (in drone sub-cells). drone: (3, H*q + 2M, W*q + 2M), padded by M = max |step|."""
+    _, H, W = aop_rgb.shape
+    s = np.nansum(aop_rgb, 0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        fa = [s, (2 * aop_rgb[1] - aop_rgb[0] - aop_rgb[2]) / s]
+    M = (drone.shape[1] - H * q) // 2
+    sc = np.full((len(steps), len(steps)), np.nan)
+    for a_, di in enumerate(steps):
+        for b_, dj in enumerate(steps):
+            i0, j0 = M + base[0] + di, M + base[1] + dj
+            sub = drone[:, i0:i0 + H * q, j0:j0 + W * q]
+            v = valid[i0:i0 + H * q, j0:j0 + W * q].reshape(H, q, W, q).all((1, 3))
+            d = sub.reshape(3, H, q, W, q).mean((2, 4))
+            ds_ = d.sum(0)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                fd = [ds_, (2 * d[1] - d[0] - d[2]) / ds_]
+            ok = v & np.isfinite(fa[0]) & np.isfinite(fa[1]) & np.isfinite(fd[1]) & (s > 0)
+            if ok.sum() < 500:
+                continue
+            sc[a_, b_] = np.mean([np.corrcoef(x[ok], y[ok])[0, 1] for x, y in zip(fa, fd)])
+    i, j = np.unravel_index(np.nanargmax(sc), sc.shape)
+    return sc, (steps[i] + base[0], steps[j] + base[1])
+
+
+def prepare_site(site: str, domain: str, out: Path, year: int) -> dict:
+    import shapely
+    t0 = time.time()
+    poly = footprint(site)
+    bx0, by0, bx1, by1 = poly.bounds
+    x0, x1 = np.floor(bx0) - MARGIN, np.ceil(bx1) + MARGIN
+    y0, y1 = np.floor(by0) - MARGIN, np.ceil(by1) + MARGIN
+    ds = open_aop_store(domain, year)
+    wl = ds.wavelength.values
+    bi = [int(np.argmin(np.abs(wl - w))) for w in (640, 550, 460, 860)]
+    sub = ds.reflectance.isel(wavelength=bi).sel(northing=slice(y1, y0), easting=slice(x0, x1))
+    A = np.asarray(sub.transpose("wavelength", "northing", "easting").values, np.float32)
+    A[A <= -9000] = np.nan
+    E, N = sub.easting.values, sub.northing.values
+    H, W = len(N), len(E)
+    ex0, ny0 = float(E[0]) - 0.5, float(N[0]) + 0.5          # AOP grid edges
+    t_aop = time.time() - t0
+
+    # registration at 25 cm, coarse then fine at 12.5 cm
+    M = int(MAX_SHIFT_M * QREG)
+    rgb_path = drone_file(site, "rgb")
+    Dreg = read_drone(rgb_path, ex0 - M / QREG, ny0 + M / QREG, W + 2 * M // QREG,
+                      H + 2 * M // QREG, QREG).astype(np.float32)
+    vreg = Dreg.sum(0) > 0
+    sc, (di, dj) = register(A[:3], Dreg, vreg, QREG, range(-M, M + 1))
+    r0 = sc[M, M]
+    rbest = np.nanmax(sc)
+    edge = abs(di) == M or abs(dj) == M
+    # sharpness: best minus the mean score 1 m away
+    ring = [sc[i, j] for i in range(sc.shape[0]) for j in range(sc.shape[1])
+            if abs(np.hypot(i - (di + M), j - (dj + M)) - QREG) < 0.5]
+    off = (dj / QREG, -di / QREG)                     # drone = AOP + (east, north)
+    del Dreg
+    Mf = 4
+    Dq = read_drone(rgb_path, ex0 + off[0] - Mf / Q, ny0 + off[1] + Mf / Q, W + 1, H + 1, Q)
+    Dq = Dq[:, :H * Q + 2 * Mf, :W * Q + 2 * Mf].astype(np.float32)
+    scf, (fi, fj) = register(A[:3], Dq, Dq.sum(0) > 0, Q, range(-1, 2))
+    off = (off[0] + fj / Q, off[1] - fi / Q)
+    t_reg = time.time() - t0 - t_aop
+
+    # drone summaries on the AOP grid, at the final offset
+    D = read_drone(rgb_path, ex0, ny0, W, H, Q, off)
+    chm = read_drone(drone_file(site, "chm"), ex0, ny0, W, H, Q, off)[0].astype(np.float32)
+    chm[(chm < -5) | (chm > 80)] = np.nan
+    valid = D.sum(0) > 0
+    g = exg(D)
+    br = D.astype(np.float32).mean(0)
+    med = np.nanmedian(br[valid])
+    green = (g > GREEN_EXG) & valid
+    shadow = (br < SHADOW_REL * med) & valid
+    vb = block(valid, Q)
+    nvalid = vb.sum(-1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        green_frac = block(green, Q).sum(-1) / nvalid
+        shadow_frac = block(shadow, Q).sum(-1) / nvalid
+        shrub_frac = block((chm >= SHRUB_H[0]) & (chm <= SHRUB_H[1]), Q).sum(-1) / nvalid
+    chm_p90 = np.nanpercentile(block(np.where(valid, chm, np.nan), Q), 90, axis=-1)
+    drone_valid = nvalid / (Q * Q)
+    xx, yy = np.meshgrid(E, N)
+    inside = shapely.contains_xy(poly, xx, yy)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ndvi = (A[3] - A[0]) / (A[3] + A[0])
+    np.savez_compressed(out / "sites" / f"{site}.npz", easting=E, northing=N,
+                        aop_rgb=A[:3].astype(np.float16), ndvi=ndvi.astype(np.float16),
+                        inside=inside, drone_valid=drone_valid.astype(np.float16),
+                        green_frac=green_frac.astype(np.float16),
+                        shadow_frac=shadow_frac.astype(np.float16),
+                        shrub_frac=shrub_frac.astype(np.float16),
+                        chm_p90=chm_p90.astype(np.float16))
+    res = dict(site=site, domain=domain, offset_e=round(off[0], 3), offset_n=round(off[1], 3),
+               r_zero=round(float(r0), 3), r_best=round(float(rbest), 3),
+               peak_minus_1m=round(float(rbest - np.nanmean(ring)), 3), at_search_edge=edge,
+               n_inside=int(inside.sum()), aop_s=round(t_aop), reg_s=round(t_reg),
+               total_s=round(time.time() - t0),
+               rgb=rgb_path.name, chm=drone_file(site, "chm").name)
+    logger.info("%-24s offset E %+.2f N %+.2f m, r %.2f -> %.2f (peak - 1 m ring %.2f)%s, %ds",
+                site, off[0], off[1], r0, rbest, res["peak_minus_1m"],
+                "  AT SEARCH EDGE" if edge else "", res["total_s"])
+    return res
+
+
+def prepare(a: argparse.Namespace) -> int:
+    out = a.out
+    (out / "sites").mkdir(parents=True, exist_ok=True)
+    x = plot_table()
+    todo = []
+    for s in a.sites or sites():
+        if (out / "sites" / f"{s}.npz").exists() and not a.redo:
+            continue
+        d = site_domain(footprint(s), x)
+        if d is None:
+            logger.warning("%s: no 2025 plots inside; skipped", s)
+            continue
+        todo.append((s, d))
+    logger.info("%d sites to prepare", len(todo))
+    prev = pd.read_csv(out / "sites.csv") if (out / "sites.csv").exists() else pd.DataFrame()
+    rows = []
+    with ThreadPoolExecutor(a.workers) as ex:
+        futs = {ex.submit(prepare_site, s, d, out, a.year): s for s, d in todo}
+        for f, s in futs.items():
+            try:
+                rows.append(f.result())
+            except Exception as e:  # noqa: BLE001
+                logger.error("%s failed: %r", s, e)
+    if rows:
+        new = pd.DataFrame(rows)
+        allr = pd.concat([prev[~prev.site.isin(new.site)] if len(prev) else prev, new])
+        allr.sort_values("site").to_csv(out / "sites.csv", index=False)
+    return 0
+
+
+# ---------------------------------------------------------------- sample
+
+def plot_table() -> pd.DataFrame:
+    """2025 meadow plot / shrub crown centres (mean of their AOP pixel centres) + field cover."""
+    x = pd.read_csv("data/raw/ESS-DIVE-Spectra/site_extraction_spectra_2025 (1).csv",
+                    usecols=["site_number", "domain", "site_type", "x_utm", "y_utm"])
+    x = x.groupby(["site_number", "site_type", "domain"])[["x_utm", "y_utm"]].mean().reset_index()
+    cv = pd.read_csv("data/raw/ESS-DIVE-Vegetation-Field-2025/chess_meadow_cover_cleaned.csv")
+    o = cv[cv.Cover_Type == "Other Cover Types"].pivot_table(
+        index="Site_Number", columns="Cover_Class_Name", values="Cover_Percent", aggfunc="sum")
+    o.columns = [c.strip() for c in o.columns]
+    site = pd.read_csv("data/raw/ESS-DIVE-Vegetation-Field-2025/chess_meadow_site_cleaned.csv")
+    f = pd.DataFrame({"field_gv": site.groupby("Site_Number").Vegetation_Cover.mean(),
+                      "field_npv": o.get("Non-Photosynthetic Vegetation"),
+                      "field_soil": o.get("Nonvegetated Dirt"),
+                      "field_rock": o.get("Nonvegetated Rock")})
+    cv["taxon"] = cv.Cover_Class_Name.str.split("-", n=1).str[1].str.strip()
+    f["field_dryland_shrub"] = cv[cv.taxon.isin(DRYLAND_TAXA)].groupby("Site_Number").Cover_Percent.sum()
+    x = x.merge(f, left_on="site_number", right_index=True, how="left")
+    x.loc[x.site_type == "Meadow", ["field_npv", "field_soil", "field_rock", "field_dryland_shrub"]] = \
+        x.loc[x.site_type == "Meadow", ["field_npv", "field_soil", "field_rock",
+                                        "field_dryland_shrub"]].fillna(0)
+    return x
+
+
+def dryland_classes() -> set[int]:
+    tl = pd.read_csv("data/derived/class_taxon_lists.csv")
+    share = tl[tl.taxon.isin(DRYLAND_TAXA)].groupby("final_label").mean_cover_pct.sum()
+    lk = pd.read_csv("data/derived/aop_classified/class_lookup_labeled.csv")
+    lk["ds"] = lk.final_label.map(share).fillna(0)
+    lk.loc[lk.final_label.isin(DRYLAND_TAXA), "ds"] = 100
+    return set(lk.value[lk.ds >= 10].astype(int))
+
+
+def map_class(domain: str, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
+    import rasterio
+    from rasterio.windows import from_bounds
+    with rasterio.open(f"data/derived/aop_classified/{domain}_class_3m_v1.tif") as r:
+        win = from_bounds(xs.min() - 5, ys.min() - 5, xs.max() + 5, ys.max() + 5, r.transform)
+        win = win.round_offsets().round_lengths()
+        a = r.read(1, window=win, boundless=True, fill_value=r.nodata or 0)
+        t = r.window_transform(win)
+    col = np.floor((xs - t.c) / t.a).astype(int)
+    row = np.floor((ys - t.f) / t.e).astype(int)
+    ok = (row >= 0) & (row < a.shape[0]) & (col >= 0) & (col < a.shape[1])
+    out = np.full(len(xs), -1)
+    out[ok] = a[row[ok], col[ok]]
+    return out
+
+
+def load_sites(out: Path) -> dict:
+    info = pd.read_csv(out / "sites.csv").set_index("site")
+    z = {}
+    for s in info.index:
+        d = dict(np.load(out / "sites" / f"{s}.npz"))
+        d = {k: (v.astype(np.float32) if v.dtype == np.float16 else v) for k, v in d.items()}
+        d["domain"] = info.domain[s]
+        z[s] = d
+    return z
+
+
+def window_stats(d: dict) -> dict:
+    """Per AOP pixel: 3x3 means for cells; 5x5 'all valid' for chips."""
+    from scipy.ndimage import minimum_filter, uniform_filter
+    ok = d["inside"] & (d["drone_valid"] > 0.99) & np.isfinite(d["ndvi"])
+    okf = ok.astype(np.float32)
+    w = {"ok5": minimum_filter(okf, 5, mode="constant") > 0,
+         "ok1": ok}
+    for k in ("green_frac", "shadow_frac", "shrub_frac", "ndvi"):
+        w[k + "3"] = uniform_filter(np.nan_to_num(d[k]), 3, mode="constant")
+    # drone CHM ground is not reliably 0 (meadows read 0.3-0.7 m at some sites):
+    # use height above the local ground (9x9 m minimum of the 1 m p90)
+    chm = np.nan_to_num(d["chm_p90"], nan=99)
+    rel = chm - minimum_filter(chm, 9, mode="nearest")
+    w["rel1"] = rel
+    w["rel3"] = -minimum_filter(-rel, 3, mode="constant")
+    return w
+
+
+def cell_shrub_cover(site: str, x: float, y: float, off: tuple[float, float]) -> float:
+    """Share of the 3x3 m cell standing > 0.25 m above the cell's own ground
+    (10th percentile of the 12.5 cm CHM): a dryland-shrub cover proxy that does
+    not depend on the CHM's absolute ground level."""
+    try:
+        c = read_drone(drone_file(site, "chm"), x - 1.5, y + 1.5, 3, 3, Q, off)[0].astype(np.float32)
+    except Exception:  # noqa: BLE001  corrupt CHM tiles
+        return np.nan
+    c[(c < -5) | (c > 80)] = np.nan
+    if np.isnan(c).mean() > 0.2:
+        return np.nan
+    return float(np.nanmean(c > np.nanpercentile(c, 10) + 0.25))
+
+
+def pick_spaced(cand: pd.DataFrame, n: int, min_dist: float, taken: list, rng) -> pd.DataFrame:
+    """Random order, greedy minimum spacing (also from already-taken points)."""
+    out = []
+    pts = [tuple(p) for p in taken]
+    cand = cand.sample(n=min(len(cand), 50 * n + 50), random_state=rng)   # thin, then space
+    for r in cand.itertuples():
+        if len(out) >= n:
+            break
+        if all((r.x - px) ** 2 + (r.y - py) ** 2 >= min_dist ** 2 for px, py in pts):
+            out.append(r.Index)
+            pts.append((r.x, r.y))
+    taken.extend((cand.loc[i, "x"], cand.loc[i, "y"]) for i in out)
+    return cand.loc[out]
+
+
+def sample(a: argparse.Namespace) -> int:
+    out = a.out
+    z = load_sites(out)
+    rng = np.random.RandomState(a.seed)
+    ds_classes = dryland_classes()
+    pix = []
+    for s, d in z.items():
+        w = window_stats(d)
+        E, N = d["easting"], d["northing"]
+        ii, jj = np.nonzero(w["ok5"])
+        t = pd.DataFrame(dict(site=s, domain=d["domain"], x=E[jj], y=N[ii],
+                              ndvi=d["ndvi"][ii, jj], green1=d["green_frac"][ii, jj],
+                              shadow1=d["shadow_frac"][ii, jj],
+                              vis=np.nanmean(d["aop_rgb"][:, ii, jj], 0),
+                              green3=w["green_frac3"][ii, jj], shadow3=w["shadow_frac3"][ii, jj],
+                              ndvi3=w["ndvi3"][ii, jj], rel1=w["rel1"][ii, jj],
+                              rel3=w["rel3"][ii, jj]))
+        pix.append(t)
+    P = pd.concat(pix, ignore_index=True)
+    logger.info("%d candidate AOP pixels (5x5 m fully inside a footprint with drone cover)", len(P))
+    P["mapcls"] = -1
+    for dom, g in P.groupby("domain"):
+        P.loc[g.index, "mapcls"] = map_class(dom, g.x.to_numpy(), g.y.to_numpy())
+    P["dryland_map"] = P.mapcls.isin(ds_classes)
+
+    # ---- Task A cells
+    taken: list = []
+    cells = []
+    plots = plot_table()
+    plots = plots[plots.site_type == "Meadow"].copy()
+    plots["x"] = np.floor(plots.x_utm) + 0.5
+    plots["y"] = np.floor(plots.y_utm) + 0.5
+    plots = plots.merge(P[["site", "x", "y"]].drop_duplicates(["x", "y"]), on=["x", "y"], how="inner")
+    soil_rock = plots.field_soil + plots.field_rock
+    for name, sel, n in [("plot_soil", soil_rock >= 20, a.n_plot_soil),
+                         ("plot_npv", (plots.field_npv >= 25) & (soil_rock < 20), a.n_plot_npv),
+                         ("plot_low", (soil_rock + plots.field_npv) <= 15, a.n_plot_low)]:
+        c = plots[sel].copy()
+        # spread across drone sites: shuffle, then take round-robin by site
+        c = c.sample(frac=1, random_state=rng)
+        c["rr"] = c.groupby("site").cumcount()
+        c = c.sort_values("rr")
+        got = pick_spaced(c, n, 6, taken, rng)
+        cells.append(got.assign(stratum=name))
+    cells = [c.drop(columns=["rr"]) for c in cells]
+    plots = plots[~plots.site_number.isin(pd.concat(cells).site_number)]
+
+    meadow_mixed = P[(P.ndvi3.between(0.3, 0.7)) & (P.rel3 < 0.5) & (1 - P.green3 - P.shadow3).between(0.3, 0.8)]
+    cells.append(pick_spaced(meadow_mixed, a.n_mixed, 6, taken, rng).assign(stratum="mixed_meadow"))
+    dry = P[P.dryland_map & (P.rel3 < 2.5)]
+    if len(dry):
+        # shrub cover measured per candidate cell from the 12.5 cm CHM (a thinned pool)
+        info = pd.read_csv(out / "sites.csv").set_index("site")
+        dry = dry.sample(n=min(len(dry), a.n_dryland_pool), random_state=rng).copy()
+        dry["shrub3"] = [cell_shrub_cover(r.site, r.x, r.y, (info.offset_e[r.site], info.offset_n[r.site]))
+                         for r in dry.itertuples()]
+        dry = dry[dry.shrub3.notna()]
+        # the CHM smooths small shrubs away (top-third median ~0.10), so the cover
+        # gradient comes from field plots; CHM picks the shrubbiest off-plot cells
+        ds = plots.field_dryland_shrub
+        n3 = a.n_dryland // 3
+        for name, sel in [("dryland_plot_hi", ds >= 20), ("dryland_plot_lo", ds.between(1, 19.9))]:
+            c = plots[sel].sample(frac=1, random_state=rng)
+            cells.append(pick_spaced(c, n3, 6, taken, rng).assign(stratum=name))
+        top = dry[dry.shrub3 >= dry.shrub3.quantile(0.8)]
+        cells.append(pick_spaced(top, a.n_dryland - 2 * n3, 6, taken, rng).assign(stratum="dryland_chm"))
+    C = pd.concat(cells, ignore_index=True)
+    # random cells: fill sites with the fewest cells first, at least --min-per-site each
+    nrand = a.n_random
+    rand = []
+    while True:
+        cnt = pd.concat([C] + rand).groupby("site").size().reindex(list(z), fill_value=0)
+        if nrand <= 0 and cnt.min() >= a.min_per_site:
+            break
+        s = cnt.idxmin()
+        got = pick_spaced(P[P.site == s], 1, 6, taken, rng)
+        if len(got) == 0:
+            break
+        rand.append(got.assign(stratum="random"))
+        nrand -= 1
+    C = pd.concat([C] + rand, ignore_index=True)
+    C = C.merge(P[["site", "x", "y", "domain", "green3", "shadow3", "ndvi3", "rel3",
+                   "dryland_map"]].drop_duplicates(["site", "x", "y"]), on=["site", "x", "y"],
+                how="left", suffixes=("_drop", ""))
+    C = C[[c for c in C.columns if not c.endswith("_drop")]]
+    C["cell_id"] = [f"C{i:03d}" for i in range(1, len(C) + 1)]
+    keep = ["cell_id", "site", "domain", "stratum", "x", "y", "site_number", "field_gv",
+            "field_npv", "field_soil", "field_rock", "field_dryland_shrub", "green3", "shadow3",
+            "shrub3", "ndvi3", "rel3", "dryland_map"]
+    C = C[[k for k in keep if k in C.columns]]
+    C.to_csv(out / "cells.csv", index=False)
+    logger.info("cells: %d\n%s\nper site: %s", len(C), C.stratum.value_counts().to_string(),
+                C.site.value_counts().to_dict())
+
+    # ---- Task B pixels: bare / dead, any brightness (no stage-1 soil rules)
+    pool = P[(P.ndvi < 0.4) & (P.green1 < 0.1) & (P.rel1 < 0.3) & (P.shadow1 < 0.3)].copy()
+    pool["vis_q"] = pd.qcut(pool.vis.rank(method="first"), 5, labels=False) + 1
+    taken_p: list = []
+    picks = []
+    for (dom, q), g in pool.groupby(["domain", "vis_q"]):
+        picks.append(pick_spaced(g, a.n_pixels // 15, 3, taken_p, rng))
+    X = pd.concat(picks, ignore_index=True)
+    X["pixel_id"] = [f"P{i:03d}" for i in range(1, len(X) + 1)]
+    X = X[["pixel_id", "site", "domain", "vis_q", "x", "y", "ndvi", "vis", "green1", "shadow1",
+           "rel1"]]
+    X.to_csv(out / "pixels.csv", index=False)
+    logger.info("pixel pool %d -> %d picked\n%s", len(pool), len(X),
+                X.groupby(["domain", "vis_q"]).size().unstack().to_string())
+    return 0
+
+
+# ---------------------------------------------------------------- build
+
+def chm_colour(h: np.ndarray) -> np.ndarray:
+    """0-1.5 m on a perceptual ramp; > 1.5 m saturated; NaN grey."""
+    from matplotlib import colormaps
+    v = np.clip(np.nan_to_num(h, nan=-1) / 1.5, 0, 1)
+    rgb = (colormaps["viridis"](v)[..., :3] * 255).astype(np.uint8)
+    rgb[~np.isfinite(h)] = 60
+    return rgb
+
+
+def chip(site: str, x: float, y: float, off: tuple[float, float], path_rgb: Path,
+         path_chm: Path, rgb_src: Path, chm_src: Path) -> None:
+    from PIL import Image
+    h = CHIP_HALF
+    q = int(CHIP_PX / (2 * h))
+    a = read_drone(rgb_src, x - h, y + h, int(2 * h), int(2 * h), q, off, "bilinear")
+    Image.fromarray(np.moveaxis(a[:3], 0, -1).astype(np.uint8)).save(
+        path_rgb.with_suffix(".tmp.jpg"), quality=88)
+    path_rgb.with_suffix(".tmp.jpg").replace(path_rgb)
+    try:
+        c = read_drone(chm_src, x - h, y + h, int(2 * h), int(2 * h), q, off, "bilinear")[0].astype(np.float32)
+        c[(c < -5) | (c > 80)] = np.nan
+    except Exception as e:  # noqa: BLE001  corrupt tiles in some CHM mosaics
+        logger.warning("CHM unreadable for %s (%s): grey chip", path_chm.name, e)
+        c = np.full((CHIP_PX, CHIP_PX), np.nan, np.float32)
+    Image.fromarray(chm_colour(c)).save(path_chm.with_suffix(".tmp.jpg"), quality=88)
+    path_chm.with_suffix(".tmp.jpg").replace(path_chm)
+
+
+def chip_key(site: str, x: float, y: float) -> str:
+    return f"{site}_{x:.1f}_{y:.1f}"
+
+
+def build(a: argparse.Namespace) -> int:
+    out = a.out
+    info = pd.read_csv(out / "sites.csv").set_index("site")
+    C = pd.read_csv(out / "cells.csv")
+    X = pd.read_csv(out / "pixels.csv")
+    (out / "chips").mkdir(exist_ok=True)
+    C["chip"] = [chip_key(r.site, r.x, r.y) for r in C.itertuples()]
+    X["chip"] = [chip_key(r.site, r.x, r.y) for r in X.itertuples()]
+    jobs = list({(r.chip, r.site, r.x, r.y) for df in (C, X) for r in df.itertuples()})
+
+    def work(j):
+        i, s, x, y = j
+        pr, pc = out / "chips" / f"{i}_rgb.jpg", out / "chips" / f"{i}_chm.jpg"
+        if pr.exists() and pc.exists():
+            return
+        chip(s, x, y, (info.offset_e[s], info.offset_n[s]), pr, pc,
+             UAS / "RGB" / info.rgb[s], UAS / "CHM" / info.chm[s])
+
+    t0 = time.time()
+    with ThreadPoolExecutor(a.workers) as ex:
+        for k, _ in enumerate(ex.map(work, jobs), 1):
+            if k % 50 == 0:
+                logger.info("  %d/%d chips (%.1f min)", k, len(jobs), (time.time() - t0) / 60)
+    rng = np.random.RandomState(a.seed)
+    qa_c = set(C.cell_id.sample(frac=a.qa_frac, random_state=rng))
+    qa_p = set(X.pixel_id.sample(frac=a.qa_frac, random_state=rng))
+
+    def clean(d):
+        return {k: (None if isinstance(v, float) and not np.isfinite(v) else
+                    (round(v, 3) if isinstance(v, float) else v)) for k, v in d.items()}
+
+    data = dict(
+        built=time.strftime("%Y-%m-%d %H:%M"), chip_half=CHIP_HALF, chip_px=CHIP_PX,
+        point_offsets=POINT_OFFSETS, cell_labels=CELL_LABELS, pixel_labels=PIXEL_LABELS,
+        cells=[clean(dict(r._asdict(), qa=r.cell_id in qa_c)) for r in C.drop(columns=[]).itertuples(index=False)],
+        pixels=[clean(dict(r._asdict(), qa=r.pixel_id in qa_p)) for r in X.itertuples(index=False)],
+        sites=info.reset_index()[["site", "offset_e", "offset_n", "r_best"]].to_dict("records"))
+    for rec in data["cells"] + data["pixels"]:
+        for k, v in list(rec.items()):
+            if isinstance(v, (np.integer, np.bool_)):
+                rec[k] = v.item()
+    (out / "data.js").write_text("window.DRONE_DATA = " +
+                                 json.dumps(data, separators=(",", ":"), allow_nan=False) + ";\n")
+    shutil.copy(TEMPLATE, out / "index.html")
+    logger.info("Wrote %s (%d cells, %d pixels; QA %d + %d)", out / "index.html", len(C), len(X),
+                len(qa_c), len(qa_p))
+    return 0
+
+
+# ---------------------------------------------------------------- apply
+
+def apply(a: argparse.Namespace) -> int:
+    out = a.out
+    lab = pd.concat([pd.read_csv(f) for f in a.labels], ignore_index=True)
+    lab["saved_at"] = pd.to_datetime(lab.saved_at)
+    lab = lab.sort_values("saved_at").drop_duplicates(["task", "item_id", "point", "pass"], keep="last")
+    C = pd.read_csv(out / "cells.csv")
+    X = pd.read_csv(out / "pixels.csv")
+    cl = lab[(lab.task == "cell") & (lab["pass"] == "main")]
+    cnt = cl.pivot_table(index="item_id", columns="label", values="point", aggfunc="count", fill_value=0)
+    for k in CELL_LABELS.values():
+        if k not in cnt:
+            cnt[k] = 0
+    n = cnt.sum(1)
+    fr = cnt.div(n, axis=0).add_prefix("drone_")
+    fr["n_points"] = n
+    sunlit = n - cnt["shadow"] - cnt["other"]
+    for k in ("gv", "dryland_shrub", "npv", "soil", "rock"):
+        fr[f"drone_{k}_sunlit"] = cnt[k] / sunlit.replace(0, np.nan)
+    fr["drone_gv_all_sunlit"] = fr.drone_gv_sunlit + fr.drone_dryland_shrub_sunlit
+    res = C.merge(fr, left_on="cell_id", right_index=True, how="left")
+    res.to_csv(out / f"drone_cells_{a.year}.csv", index=False)
+    done = res.n_points.eq(len(POINT_OFFSETS) ** 2).sum()
+    logger.info("cells: %d of %d fully labelled -> %s", done, len(C), out / f"drone_cells_{a.year}.csv")
+    pl = lab[(lab.task == "pixel") & (lab["pass"] == "main")][["item_id", "label", "note"]]
+    resp = X.merge(pl.rename(columns={"item_id": "pixel_id"}), on="pixel_id", how="left")
+    resp.to_csv(out / f"drone_pixels_{a.year}.csv", index=False)
+    logger.info("pixels: %d of %d labelled: %s", resp.label.notna().sum(), len(X),
+                resp.label.value_counts().to_dict())
+    # QA agreement
+    q = lab[lab["pass"] == "qa"]
+    if len(q):
+        m = q.merge(lab[lab["pass"] == "main"], on=["task", "item_id", "point"], suffixes=("_qa", ""))
+        for t, g in m.groupby("task"):
+            logger.info("QA %s: %d repeats, agreement %.0f%%", t, len(g), 100 * (g.label == g.label_qa).mean())
+    return 0
+
+
+# ---------------------------------------------------------------- cli
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--year", type=int, default=2025)
+    p.add_argument("--out", type=Path, default=Path("data/derived/drone_review"))
+    p.add_argument("--seed", type=int, default=2025)
+    p.add_argument("--log-level", default="INFO")
+    sp = p.add_subparsers(dest="cmd", required=True)
+    pr = sp.add_parser("prepare")
+    pr.add_argument("--sites", nargs="*")
+    pr.add_argument("--workers", type=int, default=4)
+    pr.add_argument("--redo", action="store_true")
+    sa = sp.add_parser("sample")
+    sa.add_argument("--n-plot-soil", type=int, default=20)
+    sa.add_argument("--n-plot-npv", type=int, default=10)
+    sa.add_argument("--n-plot-low", type=int, default=10)
+    sa.add_argument("--n-mixed", type=int, default=25)
+    sa.add_argument("--n-dryland", type=int, default=30)
+    sa.add_argument("--n-random", type=int, default=25)
+    sa.add_argument("--min-per-site", type=int, default=4)
+    sa.add_argument("--n-pixels", type=int, default=360)
+    sa.add_argument("--n-dryland-pool", type=int, default=600,
+                    help="Dryland candidate cells whose shrub cover is measured for the tertiles.")
+    bu = sp.add_parser("build")
+    bu.add_argument("--workers", type=int, default=8)
+    bu.add_argument("--qa-frac", type=float, default=0.10)
+    ap = sp.add_parser("apply")
+    ap.add_argument("labels", type=Path, nargs="+")
+    return p
+
+
+def main() -> int:
+    a = build_parser().parse_args()
+    logging.basicConfig(level=a.log_level, format="%(asctime)s  %(levelname)-7s  %(message)s",
+                        datefmt="%H:%M:%S")
+    return {"prepare": prepare, "sample": sample, "build": build, "apply": apply}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
