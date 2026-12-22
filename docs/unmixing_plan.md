@@ -507,6 +507,18 @@ Outputs:
 - **Coverage of each year's own pool** barely moves. In `class` mode only deciduous_tree (2018 0.99 → 0.94), water (0.99 → 0.95) and soil_bare (0.92 → 0.90) drop. `total` mode also costs snow (2018 0.96 → 0.93), herb_alpine (0.97 → 0.94) and wood (2025 0.94 → 0.91). The shortfalls come from the 4c stopping rule (stop at 95% of the *combined* pool); a per-year minimum would be stricter.
 - **Caveat on `total`:** a union of picks keeps year-specific members (herb 5 = 3 from 2018 + 2 from 2025), so coverage stays high by construction. Whether one year's bundle serves the other is the 4d pooling test. The question `total` answers in unmixing is whether the larger merged bundles add cross-class confusion, and that shows up in fractions, not coverage.
 - **Next:** stage 5 unmixing runs per mode on the CRBU plots and drone cells (2025), plus 2018 plots; compare the soil/NPV split and the 2018→2025 change on stable ground.
+- **2018 dryland row (2026-12-22, Hub `dryland-extract`):** 4 re-read 2025 CRBU crowns + 3 own 2018 crowns, gain-corrected. 6.5° from the 2025 CRBU crown median; NDVI 0.48 vs 0.59, consistent with 2018's low sagebrush-zone LAI. Carried into all three variants as a per-year stratum-only row.
+
+## Drone pixel and cell test (2026-12-22)
+
+AOP 2025 spectra at the drone-labelled pixels and 3 × 3 cells (`extract_drone_pixels.py`, Hub), unmixed by bundle NNLS with GV/NPV/soil endmembers (stratum-only rows excluded). Exploratory script in the scratchpad, not in the repo.
+- **Pure light soil unmixes as soil.** soil_light pixels (n = 50): soil 0.82, NPV 0.11. soil_mid 0.65 / 0.28. Litter and wood pixels: NPV 0.87.
+- **Darker and rougher minerals leak to NPV.** gravel_talus NPV 0.37, rock_outcrop 0.69, soil_dark 0.51 (n = 25 / 6 / 5). Across 98 mineral-labelled pixels the median soil share of non-green is 0.86, but 23% are below 0.5.
+- **No single endmember is to blame.** The leak runs through wood and wood_crown (0.20–0.37 of those pixels). Removing wood, and also lichen_rock, moves the cell bias by ≤ 0.01: litter takes their place.
+- **Cells keep the plot-scale bias:** 60 plot cells, NPV +0.13 (r 0.42), soil −0.16 (r 0.67), GV +0.02 (r 0.81) against drone sunlit fractions. With pure soils mostly right, the error sits in dark, rough and vegetation-mixed substrate, matching the meadow-plot finding (soil among plants is missed).
+- **Library variants on 2025 CRBU cells (n = 30)** barely differ (soil bias −0.16 to −0.19). `total` lowers the NPV bias (+0.09 vs +0.14) but its NPV r drops to about 0. Pooling should be judged on 2018→2025 stability, not 2025 accuracy.
+- **Next for the soil/NPV problem:** dark and rough substrate needs endmembers (the Task B substrate sub-bundles; the in-situ dark organic soils T0016/T0087/T0089 have no image analogue), or a soil/NPV merge for the plot-scale product.
+
 
 ## NPV / soil bias and soil diversity (2026-12-18, exploratory)
 
