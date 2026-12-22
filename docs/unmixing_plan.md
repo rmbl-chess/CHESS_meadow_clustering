@@ -397,7 +397,7 @@ Outputs:
    - **A held-out half of the sites:** pixel-level validation.
 3. **Canopy-to-leaf:** whatever conversion is left after the endmember is canopy-pure is a documented choice, not a fitted value.
 
-## Stage 4d: linked 2018 library (2026-12-19, built; extraction pending)
+## Stage 4d: linked 2018 library (2026-12-19; results 2026-12-21)
 
 **Why linked:** 2018 CRBU gets its own library, because the 2018↔2025 offset is mostly real greenness and phenology. Applying the 2018→2025 correction and the 2025 library would push canopy differences into the fractions. Instead of a fresh stage 1–4b pass with no in-situ or drone support for 2018, the 2025 review is transferred pixel by pixel.
 
@@ -407,9 +407,10 @@ Outputs:
 |---|---|
 | `points` | Every 2025 CRBU `review_keep` candidate: 52,736 points in 1,914 blocks, with the 2025 spectra embedded so the Hub needs only this file (116 MB). `--max-blocks N` keeps the bandwidth-limited greedy subsample (the first local design: 250 blocks, 9,728 points, 18%). |
 | `extract` | Reads 2018 at those pixels, one bounding-box read per 500 × 500 block. Resumable, with retries. Per point: the centre pixel, the 3 × 3 mean, neighbourhood heterogeneity, and the angle from the 2025 spectrum to each of the nine 2018 pixels around it. `--shift DY,DX` re-reads 2018 offset by whole pixels. **Run on the Hub:** locally the virtual store gave about 19 MB/s on 2026-12-18 but about 0.4 MB/s on 2026-12-20. |
-| `link` | Logs a co-registration check first: on heterogeneous 2025 neighbourhoods, which of the nine 2018 offsets best matches the 2025 spectrum. A systematic net share beyond about ±0.15 toward one side means a whole-pixel misregistration; rerun `extract --shift`. Then for each pair: spectral angle, log brightness ratio, NDVI in both years. `linked_keep` = 2018 valid, angle ≤ the subclass median + 2 MAD (capped at 8°), and \|log ratio\| ≤ 0.4. The cut is per subclass because the paired angle includes 1 m geolocation error between flights. It writes `endmember_review_2018.parquet` and `endmember_spectra_CRBU_2018.parquet` in the stage-4c layout. |
+| `gain` | Per-band 2018/2025 radiometric gain: the median ratio over homogeneous, unchanged soil and rock pairs, refitted twice on pairs within their subclass angle threshold → `endmember_gain_CRBU_2018.csv`. Bands outside the library range keep gain 1. |
+| `link` | Divides 2018 by the gain (`--no-gain` to skip), so the angle cut sees material change only and the 2018 library sits on the 2025 radiometric scale. **2018 imagery must be divided by the same gain before unmixing with it.** Logs a co-registration check first: on heterogeneous 2025 neighbourhoods, which of the nine 2018 offsets best matches the 2025 spectrum. A systematic net share beyond about ±0.15 toward one side means a whole-pixel misregistration; rerun `extract --shift`. Then for each pair: spectral angle, log brightness ratio, NDVI in both years. `linked_keep` = 2018 valid, angle ≤ the subclass median + 2 MAD (capped at 8°), and \|log ratio\| ≤ 0.4. The cut is per subclass because the paired angle includes 1 m geolocation error between flights. It writes `endmember_review_2018.parquet` and `endmember_spectra_CRBU_2018.parquet` in the stage-4c layout. |
 | `build_endmember_library.py --year 2018 --domains CRBU --no-dryland` | Prunes 2018 unchanged (same RMSE and coverage rules). |
-| `dryland` | 2018 at the 4 CRBU 2025 dryland crowns (shrubs persist) plus the 3 2018 *Artemisia* crowns → a 2018 `dryland_shrub` median, with its angle to the 2025 CRBU median. |
+| `dryland-points` → `dryland-extract` → `dryland` | 2018 at the 4 CRBU 2025 dryland crowns (39 pixels; shrubs persist) plus the 3 2018 *Artemisia* crowns → a gain-corrected 2018 `dryland_shrub` median, with its angle to the 2025 CRBU median. Split so the Hub needs only a 4 KB points file: `dryland-points` (local, reads the raw site-spectra CSVs), `dryland-extract` (Hub, S3), `dryland` (local). |
 | `pool` | The pooling test (below) → `endmember_pooling_2018.csv`. |
 
 **Pooling test.** Hypothesis: the stable classes can share one bundle across years: soil, rock, conifer, water, lichen_rock and wood. Herb, shrub, litter and snow are expected to differ. For each subclass, using linked pairs that pass `linked_keep`:
@@ -428,7 +429,84 @@ Outputs:
 - **Check co-registration instead of absorbing it.** The per-subclass angle cut assumed 1 m misregistration is random. A systematic whole-pixel shift would instead bias every pair, and is cheap to detect from the 3 × 3 already read.
 - **Homogeneous pairs for the radiometric ratio.** The smoke test's SWIR-2 darkening (0.84–0.94 on ~12 pairs) could be edge mixing; the homogeneous subset rules that out.
 
-**Results:** pending the Hub `extract`.
+**Results (2026-12-21, Hub extract of all candidates):**
+- **Coverage:** 44,047 of 52,736 points have 2018 data; 27,271 pass `linked_keep`.
+- **Co-registration:** no systematic shift. On 3,147 heterogeneous points the best-matching 2018 offset is spread over all nine (centre 8%, net N–S −0.04, E–W −0.09). Position error is random at about 1 px, so no `--shift`.
+- **Kept share:** lichen_rock 0.84, rock 0.79, soil 0.69–0.78, shrub 0.74, deciduous 0.67, litter 0.64–0.67, herb 0.45–0.60, conifer 0.56, snow 0.56, wood 0.16, water 0.09. Conifer is 2018-brighter (median log ratio +0.23) and water differs (+0.30).
+- **2018 library:** 120 endmembers (GV 25, NPV 34, soil 53, snow 7, water 1) vs 2025 CRBU 89. The 2018 soil bundles also model 9–22% of the NPV pool.
+- **Raw pooling fails everywhere except shrub** (loss 0.04). Soil loses 0.25–0.39 coverage when the 2025 bundle models the 2018 pool.
+- **The cause is a smooth spectral tilt, not material change.** On homogeneous mineral pairs, 2018/2025 = 1.29 (450 nm), 1.21 (550), 1.17 (650), 1.09 (900), 1.07 (1150), 1.04 (1650), 0.98 (2100–2400).
+  - The tilt (blue/SWIR-2 ratio ≈ 1.29) is the same within ±0.03 across elevation quartiles, illumination (cos i), northing, subclass and every 2025 flight line. Overall brightness varies with easting (blue 1.19–1.37), which looks like flight or BRDF differences; the 2-EM scale factor absorbs that.
+  - First read as 5× the committed NDVI < 0.20 correction; that was a units error (the table is in L2-normalized units). See the year-effect reconciliation below.
+- **A per-band gain fitted on soil and rock rescues pooling.** Leave-one-out within the minerals, and tested on held-out classes (max coverage loss, raw → with gain):
+
+| Subclass | Raw | With mineral gain |
+|---|---|---|
+| soil_bare / soil_open / soil_alpine | 0.30 / 0.39 / 0.25 | 0.06 / 0.07 / 0.10 |
+| rock | 0.27 | 0.14 |
+| lichen_rock (held out) | 0.19 | 0.04 |
+| litter (held out) | 0.22 | 0.04 |
+| water (held out) | 0.19 | 0.05 |
+| deciduous_tree (held out) | 0.11 | 0.04 |
+| conifer / snow / herb / litter_alpine / wood | 0.10 / 0.21 / 0.46 / 0.44 / 0.22 | 0.08 / 0.17 / 0.38 / 0.20 / 0.21 |
+
+  The gain is saved as `data/derived/endmembers/linked_gain_2018_minerals.csv`. Herb, snow, alpine litter and wood still differ after the gain, as expected for phenology and turnover.
+- **`dryland`:** not run yet; it reads 2018 at the crown pixels, so it needs the Hub.
+
+**Year-effect reconciliation (2026-12-21).** Script: `code/python/check_linked_year_gain.py` (needs raw 2018 linked spectra: `link --no-gain`).
+- **Same tilt in both datasets.** v2 bare pairs (845 non-vegetated, NDVI < 0.2 both years, 3 × 3 means): 2018/2025 = 1.29 / 1.22 / 1.19 / 1.12 / 1.09 / 1.06 / 1.01 / 1.00 (450–2400 nm), vs linked minerals 1.28 / 1.20 / 1.17 / 1.10 / 1.07 / 1.04 / 0.99 / 0.98.
+- **In L2 units all three agree:** committed NDVI < 0.20 delta, v2 bare and linked minerals are all about −0.005 in the visible and +0.004 in SWIR-2. The committed correction already carries the tilt in shape space.
+- **The tilt is a multiplicative gain, not an additive offset.** Per-band additive and affine fits on the same minerals do worse, and break dark conifer and bright snow. The gain improves conifer (1.98° → 1.71° median pair angle), deciduous trees (1.72° → 1.44°), snow (2.41° → 2.24°), sagebrush (3.29° → 2.31°) and every mineral/NPV class (about 3.3° → 1.3°).
+- **It applies to vegetation too; the meadow "worsening" is real greenness change.** Pooled meadow and shrub v2 pairs, binned by log(2018/2025 HLS LAI at acquisition):
+
+| LAI ratio bin | n | Raw angle | Gain angle | Improved | Post-gain NIR ratio |
+|---|---|---|---|---|---|
+| ≤ −0.4 | 1,024 | 5.59 | 6.85 | 0.17 | 0.86 |
+| −0.4 to −0.2 | 621 | 3.17 | 3.53 | 0.30 | 0.92 |
+| −0.2 to −0.1 | 378 | 2.78 | 2.54 | 0.44 | 0.96 |
+| −0.1 to 0 | 273 | 2.39 | 1.81 | 0.54 | 0.99 |
+| 0 to 0.1 | 109 | 3.04 | 1.91 | 0.64 | 1.03 |
+| > 0.1 | 143 | 3.79 | 2.97 | 0.70 | 1.04 |
+
+  Where 2018 LAI was equal or higher, the gain makes meadow pairs agree better. Where it was lower, the raw tilt (2018 brighter in the visible and NIR) was partly cancelling the greenness deficit. After the gain, the NIR ratio tracks the LAI change monotonically.
+- **Revises the year-effect "radiometric null".** The null still holds in its narrow sense: flight-day and view-geometry terms don't beat a single global offset, and the tilt's shape is constant across flight lines. But "the bare offset worsens vegetation, so the vegetated offset isn't radiometric" was the wrong inference: a uniform radiometric gain exists and applies to every material. The vegetated correction (M6) absorbs gain and greenness condition together. That is right for the classifier, which wants class-consistent spectra, but not for unmixing, which should keep the real greenness difference.
+- **Consequence for 4d:** `linked_keep` was thresholded on raw 2018 spectra. For herbs that favoured pairs where the tilt masked a greenness drop. Apply the gain before `link` so the angle cut sees material change only. Done below.
+
+**Gain-corrected rebuild (2026-12-22).** `gain` → `link` → `build_endmember_library.py --year 2018 --domains CRBU --no-dryland` → `pool`. The raw-spectra run's outputs are superseded.
+- **Gain:** fitted on 6,137 pairs; 1.289 (450–520 nm), 1.212, 1.181, 1.106 (800–900), 1.076, 1.045 (1500–1750), 0.987, 0.980 (2200–2400).
+- **Link:** median mineral pair angle falls from about 3.4° to 1.3–1.8° and the per-subclass cuts tighten to 3.1–4.4°. Herb keeps 4,104 pairs (was 4,618) as the tilt no longer hides greenness drops; herb_alpine 934 (was 1,041). 26,958 kept overall.
+- **Library:** 108 endmembers (GV 22, NPV 31, soil 48, snow 6, water 1), vs 120 raw and 89 for 2025 CRBU. soil_open's bundle still models 28% of the NPV pool, the same soil/NPV overlap as 2025.
+- **Pooling** (max coverage loss from swapping bundles, raw → gain; poolable at ≤ 0.05):
+
+| Subclass | Raw | Gain | Poolable |
+|---|---|---|---|
+| soil_bare / soil_open | 0.30 / 0.39 | 0.03 / 0.05 | yes |
+| lichen_rock / litter | 0.19 / 0.22 | 0.02 / 0.04 | yes |
+| water / deciduous_tree / shrub | 0.19 / 0.11 / 0.04 | 0.04 / 0.05 / 0.03 | yes |
+| conifer / soil_alpine / snow | 0.10 / 0.25 / 0.21 | 0.06 / 0.08 / 0.09 | near |
+| rock | 0.27 | 0.14 | no: the 2025 rock bundle covers 0.82 of the 2018 pool |
+| herb / herb_alpine / litter_alpine / wood | 0.46 / 0.23 / 0.44 / 0.22 | 0.28 / 0.14 / 0.25 / 0.13 | no (phenology, turnover) |
+
+- **Residual 2018/2025 ratios after the gain:** about 1.00 in every region for soil and rock, and 0.96–0.99 for lichen and litter. Vegetation is still brighter in 2018 in the visible (1.10–1.16) and SWIR-2 (1.08–1.15), herb is lower in NIR (0.92), and conifer is uniformly brighter (log ratio +0.15). That is canopy condition and BRDF, which per-year GV bundles keep.
+- **Next:** build shared bundles for the poolable classes (union of both years' picks, re-pruned); decide whether conifer, soil_alpine and snow (0.06–0.09) share or stay per-year; run the 2018 `dryland` step on the Hub (it now applies the gain).
+
+## Stage 4e: cross-year library variants (2026-12-22)
+
+`code/python/pool_endmember_library.py` writes the full CRBU library for each year under three pooling modes, so unmixing experiments can swap them: `endmember_library_CRBU_{none,class,total}_{2025,2018}.csv`, plus a coverage table in `endmember_pooling_variants_CRBU.csv`.
+
+| Mode | Shared across years | Per-year |
+|---|---|---|
+| `none` | nothing (the 4c/4d libraries) | everything |
+| `class` (user decision 2026-12-22) | soil_bare, soil_open, soil_alpine, lichen_rock, litter, water, deciduous_tree, shrub | conifer, snow, rock, herb, herb_alpine, litter_alpine, wood, wood_crown |
+| `total` | every subclass | nothing |
+
+- **Shared bundle:** the union of both years' picks for the subclass, re-pruned with the 4c rules on both years' pools combined. Each year's pool is subsampled to the same size so neither year dominates (`--no-balance` to skip). 2018 spectra carry the 4d gain, so both years sit on the 2025 scale; **2018 imagery must be divided by `endmember_gain_CRBU_2018.csv` before unmixing with any 2018 variant.**
+- **`--pooled`** changes the class-mode set for other experiments.
+- **Stratum-only rows** (dryland_shrub) stay per-year in every mode. 2018 has none until the Hub `dryland` step runs.
+- **Sizes:** `none` 96 (2025) / 108 (2018); `class` 98 / 109 with 60 shared; `total` 102 / 101.
+- **Coverage of each year's own pool** barely moves. In `class` mode only deciduous_tree (2018 0.99 → 0.94), water (0.99 → 0.95) and soil_bare (0.92 → 0.90) drop. `total` mode also costs snow (2018 0.96 → 0.93), herb_alpine (0.97 → 0.94) and wood (2025 0.94 → 0.91). The shortfalls come from the 4c stopping rule (stop at 95% of the *combined* pool); a per-year minimum would be stricter.
+- **Caveat on `total`:** a union of picks keeps year-specific members (herb 5 = 3 from 2018 + 2 from 2025), so coverage stays high by construction. Whether one year's bundle serves the other is the 4d pooling test. The question `total` answers in unmixing is whether the larger merged bundles add cross-class confusion, and that shows up in fractions, not coverage.
+- **Next:** stage 5 unmixing runs per mode on the CRBU plots and drone cells (2025), plus 2018 plots; compare the soil/NPV split and the 2018→2025 change on stable ground.
 
 ## NPV / soil bias and soil diversity (2026-12-18, exploratory)
 

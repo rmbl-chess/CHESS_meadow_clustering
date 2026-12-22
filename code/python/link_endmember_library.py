@@ -22,7 +22,17 @@ consistent with its 2025 label.
            heterogeneity, and the angle from the base-year spectrum to each
            of the 9 target-year pixels around it (co-registration check).
            --shift DY,DX reads the target year offset by whole pixels
-  link     logs the co-registration check (which 3x3 offset best matches the
+  gain     the per-band radiometric gain target/base, fitted on homogeneous
+           mineral pairs (soil + rock subclasses) that did not change: two
+           passes, the second refitting on pairs within their subclass angle
+           threshold after the first gain. Writes endmember_gain_<D>_<Y>.csv.
+           The year-effect check (docs/unmixing_plan.md, stage 4d) shows this
+           is a uniform multiplicative gain that applies to every material.
+  link     divides the target-year spectra by the gain (if present; --no-gain
+           to skip), so the angle cut and the library see material change only
+           and the target-year library is on the base-year radiometric scale
+           (unmix target-year imagery divided by the same gain);
+           logs the co-registration check (which 3x3 offset best matches the
            base-year spectrum, on heterogeneous neighbourhoods);
            per pair: spectral angle, brightness ratio, NDVI in both years;
            linked_keep = valid in both, angle <= the subclass threshold, and
@@ -30,11 +40,16 @@ consistent with its 2025 label.
            review + spectra files in the stage-4c layout, so
              build_endmember_library.py --year 2018 --domains CRBU
            prunes them unchanged.
-  dryland  the target-year dryland_shrub median: target-year reflectance at
-           the base-year crown footprint pixels in the domain (shrubs persist)
-           plus the target year's own dryland crowns; appended to
-           endmember_library_<Y>.csv (stratum_only), with its angle to the
-           base-year median
+  dryland  the target-year dryland_shrub median, in three parts so the Hub
+           needs only one small file:
+             dryland-points   (local) base-year crown footprint pixels in the
+                              domain, the base-year crown spectra and the
+                              target year's own dryland crowns
+             dryland-extract  (Hub) target-year reflectance at those pixels
+                              (shrubs persist)
+             dryland          (local) median of re-read + own crowns, divided
+                              by the gain; appended to endmember_library_<Y>.csv
+                              (stratum_only), with its angle to the base median
   pool     the pooling test, per class and subclass: can one year's bundle
            model the other year's pool (cross-year CoB at the 4c RMSE)? The
            per-band median ratio target/2025 of linked pairs shows any
@@ -49,8 +64,11 @@ them only.
 
   python code/python/link_endmember_library.py points
   python code/python/link_endmember_library.py extract
+  python code/python/link_endmember_library.py gain
   python code/python/link_endmember_library.py link
   python code/python/build_endmember_library.py --year 2018 --domains CRBU --no-dryland
+  python code/python/link_endmember_library.py dryland-points     # local
+  python code/python/link_endmember_library.py dryland-extract    # Hub
   python code/python/link_endmember_library.py dryland
   python code/python/link_endmember_library.py pool
 """
@@ -76,6 +94,8 @@ from extract_year_effect_spectra import open_aop_store  # noqa: E402
 from prune_endmember_candidates import LIB_RANGE, angles_deg, band_mask, fill_bands  # noqa: E402
 
 logger = logging.getLogger("link_endmember_library")
+META = ["domain", "cluster", "dem"]      # base-year metadata the 4c pruning reads
+GAIN_FIT = ("soil_bare", "soil_open", "soil_alpine", "rock")
 STABLE = ("soil", "rock", "conifer", "water", "lichen_rock", "wood")   # pooling hypotheses
 
 
@@ -86,6 +106,10 @@ def paths(a) -> dict:
                 raw=d / f"endmember_link_spectra_{D}_{Y}.parquet",
                 review=d / f"endmember_review_{Y}.parquet",
                 spectra=d / f"endmember_spectra_{D}_{Y}.parquet",
+                gain=d / f"endmember_gain_{D}_{Y}.csv",
+                dry_points=d / f"endmember_dryland_points_{D}_{Y}.parquet",
+                dry_crowns=d / f"endmember_dryland_crowns_{D}_{Y}.parquet",
+                dry_spectra=d / f"endmember_dryland_spectra_{D}_{Y}.parquet",
                 pooling=d / f"endmember_pooling_{Y}.csv")
 
 
@@ -131,8 +155,8 @@ def points(a) -> int:
     cols = [c for c in s.columns if c.startswith("rfl1_band_")]
     s = s.set_index("point_id").loc[p.point_id, cols].astype(np.float32)
     s.columns = [c.replace("rfl1_", "base_") for c in cols]
-    p = pd.concat([p[["point_id", "class", "subclass", "x_utm", "y_utm", "bx", "by", "sa3_mean",
-                      "ndvi1", "in_base_library"]].reset_index(drop=True),
+    p = pd.concat([p[["point_id", "class", "subclass", *META, "x_utm", "y_utm", "bx", "by",
+                      "sa3_mean", "ndvi1", "in_base_library"]].reset_index(drop=True),
                    s.reset_index(drop=True)], axis=1)
     p.to_parquet(paths(a)["points"], index=False)
     logger.info("%d blocks (%d hold library endmembers) -> %d linked points; per subclass: %s",
@@ -269,7 +293,7 @@ def coregistration(raw: pd.DataFrame, pts: pd.DataFrame, a) -> None:
     ac = [f"ang_{oy:+d}{ox:+d}" for oy, ox in OFFSETS]
     R = raw.merge(pts[["point_id", "sa3_mean"]].rename(columns={"sa3_mean": "sa3_base"}),
                   on="point_id")
-    R = R[(R.sa3_base >= 2 * a.homog_max) & R[ac].notna().all(1)]
+    R = R[(R.sa3_base >= 2 * a.homog_max) & R[ac].notna().all(axis=1)]
     if R.empty:
         logger.warning("co-registration: no heterogeneous neighbourhoods")
         return
@@ -278,7 +302,7 @@ def coregistration(raw: pd.DataFrame, pts: pd.DataFrame, a) -> None:
     grid = share.to_numpy().reshape(3, 3)
     dy = grid[2].sum() - grid[0].sum()            # + = target year best matches one row south
     dx = grid[:, 2].sum() - grid[:, 0].sum()      # + = one column east
-    gain = (R[ac[4]] - R[ac].min(1)).median()
+    gain = (R[ac[4]] - R[ac].min(axis=1)).median()
     logger.info("co-registration (%d heterogeneous points, base sa3 >= %.1f deg, shift %s): share of "
                 "best-matching 3x3 offset (row = dy -1/0/+1, col = dx -1/0/+1):\n%s\n"
                 "net south-north %+.3f, east-west %+.3f; median angle gain of best over centre "
@@ -287,29 +311,91 @@ def coregistration(raw: pd.DataFrame, pts: pd.DataFrame, a) -> None:
                 np.array2string(grid, precision=3), dy, dx, gain)
 
 
-def link(a) -> int:
+def pair_stats(X5: np.ndarray, X8: np.ndarray, mask: np.ndarray):
+    """Validity, spectral angle (deg) and log brightness ratio target/base, per pair."""
+    A, B = X5[:, mask], X8[:, mask]
+    valid = np.isfinite(B).all(1) & ((B < -0.005).mean(1) <= 0.05)
+    num = np.einsum("ij,ij->i", np.nan_to_num(A), np.nan_to_num(B))
+    den = np.linalg.norm(np.nan_to_num(A), axis=1) * np.linalg.norm(np.nan_to_num(B), axis=1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ang = np.degrees(np.arccos(np.clip(num / np.where(den > 0, den, np.nan), -1, 1)))
+        lr = np.log(np.nansum(B, 1) / np.nansum(A, 1))
+    return valid, np.where(valid, ang, np.nan), np.where(valid, lr, np.nan)
+
+
+def load_pairs(a):
     P = paths(a)
     pts = pd.read_parquet(P["points"])
+    if not set(META) <= set(pts.columns):       # points files written before META was carried
+        pts = pts.merge(base_candidates(a)[["point_id", *META]], on="point_id", how="left")
     raw = pd.read_parquet(P["raw"])
     wl = pd.read_csv(a.dir / f"endmember_spectra_{a.year}_wavelengths.csv")["wavelength_nm"].to_numpy()
     cols = [f"rfl1_band_{i + 1}" for i in range(len(wl))]
     X5 = pts.set_index("point_id").loc[raw.point_id][[c.replace("rfl1_", "base_") for c in cols]] \
         .to_numpy(np.float32)
-    coregistration(raw, pts, a)
     X8 = raw[cols].to_numpy(np.float32)
     mask = band_mask(wl, LIB_RANGE) & ~fill_bands(X5) & ~fill_bands(X8)
-    A, B = X5[:, mask], X8[:, mask]
-    valid = np.isfinite(B).all(1) & ((B < -0.005).mean(1) <= 0.05)
-    num = np.einsum("ij,ij->i", np.nan_to_num(A), np.nan_to_num(B))
-    den = np.linalg.norm(np.nan_to_num(A), axis=1) * np.linalg.norm(np.nan_to_num(B), axis=1)
+    return P, pts, raw, wl, cols, X5, X8, mask
+
+
+def read_gain(a, nb: int) -> np.ndarray | None:
+    f = paths(a)["gain"]
+    if a.no_gain or not f.exists():
+        return None
+    g = pd.read_csv(f).sort_values("band_number").gain.to_numpy(np.float32)
+    if len(g) != nb:
+        raise ValueError(f"{f}: {len(g)} bands, expected {nb}")
+    return g
+
+
+def gain(a) -> int:
+    P, pts, raw, wl, cols, X5, X8, mask = load_pairs(a)
+    m = pts.set_index("point_id").loc[raw.point_id].reset_index()
+    homog = ((m.sa3_mean <= a.homog_max) & (raw.sa3_mean.to_numpy() <= a.homog_max)).to_numpy()
+    fit = homog & m.subclass.isin(GAIN_FIT).to_numpy()
+    valid, ang, lr = pair_stats(X5, X8, mask)
+    use = fit & valid & (ang <= a.max_angle) & (np.abs(lr) <= a.max_log_ratio)   # pass 1: unchanged
+    with np.errstate(invalid="ignore", divide="ignore"):
+        R = X8 / X5
+    G = np.nanmedian(R[use], axis=0)
+    for _ in range(2):                          # refit on pairs within their own threshold after gain
+        _, ang, lr = pair_stats(X5, X8 / np.where(mask, G, 1), mask)
+        sub = m.subclass.to_numpy()
+        thr = pd.Series(ang[fit & valid]).groupby(sub[fit & valid]).apply(
+            lambda x: mad_cap(x, a.mad_k, a.max_angle))
+        use = fit & valid & (ang <= pd.Series(sub).map(thr).to_numpy()) & (np.abs(lr) <= a.max_log_ratio)
+        G = np.nanmedian(R[use], axis=0)
+    out = pd.DataFrame({"band_number": np.arange(1, len(wl) + 1), "wavelength_nm": wl,
+                        "gain": np.where(mask & np.isfinite(G), G, 1.0), "fitted": mask & np.isfinite(G),
+                        "n_pairs": int(use.sum())})
+    out.to_csv(P["gain"], index=False)
+    summ = {f"{lo}-{hi}": round(float(np.nanmedian(G[mask & (wl >= lo) & (wl < hi)])), 3)
+            for lo, hi in ((450, 520), (520, 600), (600, 700), (800, 900), (1000, 1300), (1500, 1750),
+                           (2000, 2200), (2200, 2400))}
+    logger.info("gain %d/%d from %d homogeneous unchanged mineral pairs (%s): %s -> %s", a.year,
+                a.base_year, int(use.sum()), ", ".join(GAIN_FIT), summ, P["gain"])
+    return 0
+
+
+def link(a) -> int:
+    P, pts, raw, wl, cols, X5, X8, mask = load_pairs(a)
+    coregistration(raw, pts, a)
+    G = read_gain(a, len(wl))
+    if G is None:
+        logger.warning("no radiometric gain applied (%s)", "--no-gain" if a.no_gain else
+                       f"{P['gain']} missing; run gain first")
+    else:
+        X8 = X8 / G
+        logger.info("target-year spectra divided by %s", P["gain"])
+    valid, angle, lr = pair_stats(X5, X8, mask)
     L = pts[[c for c in pts.columns if not c.startswith("base_band_")]].merge(
         raw[["point_id", "sa3_mean", "ndvi1"]].rename(
         columns={"sa3_mean": "sa3_mean_t", "ndvi1": "ndvi_t"}), on="point_id")
     L = L.set_index("point_id").loc[raw.point_id].reset_index()
-    L["angle_pair"] = np.where(valid, np.degrees(np.arccos(np.clip(num / np.where(den > 0, den, np.nan),
-                                                                      -1, 1))), np.nan)
-    L["log_ratio"] = np.where(valid, np.log(np.nansum(B, 1) / np.nansum(A, 1)), np.nan)
+    L["angle_pair"] = angle
+    L["log_ratio"] = lr
     L["valid_t"] = valid
+    L["gain_applied"] = G is not None
     thr = L[valid].groupby("subclass").angle_pair.apply(lambda x: mad_cap(x, a.mad_k, a.max_angle))
     L["angle_max"] = L.subclass.map(thr)
     L["linked_keep"] = valid & (L.angle_pair <= L.angle_max) & (L.log_ratio.abs() <= a.max_log_ratio)
@@ -331,57 +417,99 @@ def link(a) -> int:
     rv["review_relabel"] = None                 # relabels already applied to class/subclass
     rv["keep_basis"] = f"linked_{a.base_year}"
     rv.to_parquet(P["review"], index=False)
-    raw[["point_id"] + cols].to_parquet(P["spectra"], index=False)
+    pd.concat([raw[["point_id"]], pd.DataFrame(X8, columns=cols)], axis=1).to_parquet(
+        P["spectra"], index=False)
     logger.info("Wrote %s (%d kept) and %s", P["review"], int(rv.review_keep.sum()), P["spectra"])
     return 0
 
 
-def dryland(a) -> int:
+def dryland_points(a) -> int:
+    """Local: crown pixels to re-read, plus the base-year median and the target year's own crowns."""
     from build_endmember_library import DRYLAND_GENERA, DRYLAND_HERBACEOUS
+    P = paths(a)
     sr = pd.read_csv(a.shrub_records)
     dry = sr[sr.genus.isin(DRYLAND_GENERA) & ~sr.species.isin(DRYLAND_HERBACEOUS)]
-    ds = open_aop_store(a.domain, a.year)
-    wls = np.asarray(ds.wavelength.values, float)
-    nb = len(wls)
-    rc = [f"rfl_band_{i + 1}" for i in range(nb)]
-    # base-year crowns in the domain, re-read in the target year
+    wl = pd.read_csv(a.dir / f"endmember_spectra_{a.year}_wavelengths.csv")["wavelength_nm"].to_numpy()
+    rc = [f"rfl_band_{i + 1}" for i in range(len(wl))]
     x = pd.read_csv(a.site_spectra.format(year=a.base_year),
                     usecols=["site_number", "site_type", "domain", "x_utm", "y_utm"] + rc)
     x = x[(x.site_type == "Shrub") & (x.domain == a.domain)
           & x.site_number.isin(dry[dry.Year == a.base_year].site_number)]
-    base_med = np.median(x.groupby("site_number")[rc].mean().to_numpy(float), axis=0)
     pts = x[["site_number", "x_utm", "y_utm"]].reset_index(drop=True)
     pts["point_id"] = np.arange(len(pts))
     pts["bx"] = ((pts.x_utm - 0.5) // BLOCK).astype(int)
     pts["by"] = ((pts.y_utm - 0.5) // BLOCK).astype(int)
+    pts.to_parquet(P["dry_points"], index=False)
+    base = x.groupby("site_number")[rc].mean()
+    own = pd.read_csv(a.site_spectra.format(year=a.year), usecols=["site_number"] + rc)
+    own = own[own.site_number.isin(dry[dry.Year == a.year].site_number)].groupby("site_number")[rc].mean()
+    pd.concat([base.assign(source=f"base_{a.base_year}"), own.assign(source=f"own_{a.year}")]) \
+        .reset_index().to_parquet(P["dry_crowns"], index=False)
+    logger.info("%d crown pixels (%d %d crowns) -> %s; %d base + %d own crowns -> %s", len(pts),
+                len(base), a.base_year, P["dry_points"], len(base), len(own), P["dry_crowns"])
+    return 0
+
+
+def dryland_extract(a) -> int:
+    """Hub: target-year reflectance at the base-year crown pixels."""
+    P = paths(a)
+    pts = pd.read_parquet(P["dry_points"])
+    ds = open_aop_store(a.domain, a.year)
+    wls = np.asarray(ds.wavelength.values, float)
     recs = []
     for _, g in pts.groupby(["bx", "by"]):
-        recs += extract_block(ds.reflectance, g, wls)
+        for attempt in range(5):
+            try:
+                recs += extract_block(ds.reflectance, g, wls)
+                break
+            except Exception as e:                          # noqa: BLE001  transient S3 stalls
+                logger.warning("retry %d: %s", attempt + 1, str(e)[:120])
+                time.sleep(10 * (attempt + 1))
+        else:
+            logger.error("block failed; rerun")
+            return 1
+    rc = [f"rfl_band_{i + 1}" for i in range(len(wls))]
     px = pd.DataFrame(np.stack([r["_px"] for r in recs]), columns=rc)
-    px["site_number"] = pts.set_index("point_id").loc[[r["point_id"] for r in recs]].site_number.values
-    crowns = [px.groupby("site_number")[rc].mean()]
-    # the target year's own crowns (its site extraction has no domain / site_type)
-    own = pd.read_csv(a.site_spectra.format(year=a.year), usecols=["site_number"] + rc)
-    own = own[own.site_number.isin(dry[dry.Year == a.year].site_number)]
-    crowns.append(own.groupby("site_number")[rc].mean())
-    C = pd.concat(crowns).to_numpy(float)
+    px.insert(0, "site_number", pts.set_index("point_id").loc[[r["point_id"] for r in recs]]
+              .site_number.values)
+    px.to_parquet(P["dry_spectra"], index=False)
+    logger.info("Wrote %s: %d of %d crown pixels", P["dry_spectra"], len(px), len(pts))
+    return 0
+
+
+def dryland(a) -> int:
+    """Local: target-year crown median (gain-corrected), appended to the target-year library."""
+    P = paths(a)
+    wls = pd.read_csv(a.dir / f"endmember_spectra_{a.year}_wavelengths.csv")["wavelength_nm"].to_numpy()
+    nb = len(wls)
+    rc = [f"rfl_band_{i + 1}" for i in range(nb)]
+    cr = pd.read_parquet(P["dry_crowns"])
+    base_med = np.median(cr[cr.source == f"base_{a.base_year}"][rc].to_numpy(float), axis=0)
+    px = pd.read_parquet(P["dry_spectra"])
+    crowns = [px.groupby("site_number")[rc].mean(),
+              cr[cr.source == f"own_{a.year}"].set_index("site_number")[rc]]
+    C = np.array(pd.concat(crowns).to_numpy(float), copy=True)
     C[C <= -9000] = np.nan
+    G = read_gain(a, nb)
+    if G is not None:                           # same radiometric scale as the linked library
+        C = C / G
     med = np.nanmedian(C, axis=0)
     ok = band_mask(wls, LIB_RANGE) & np.isfinite(med) & np.isfinite(base_med) \
         & ~np.isclose(med, -0.01) & ~np.isclose(base_med, -0.01)
     ang = float(angles_deg(med[ok][None], base_med[ok][None])[0, 0])
-    logger.info("%s %d dryland_shrub: %d re-read %d crowns + %d own %d crowns; angle to the %d "
-                "%s crown median %.2f deg", a.domain, a.year, len(crowns[0]), a.base_year,
-                len(crowns[1]), a.year, a.base_year, a.domain, ang)
+    logger.info("%s %d dryland_shrub: %d re-read %d crowns + %d own %d crowns (gain %s); angle to "
+                "the %d %s crown median %.2f deg", a.domain, a.year, len(crowns[0]), a.base_year,
+                len(crowns[1]), a.year, "applied" if G is not None else "NOT applied",
+                a.base_year, a.domain, ang)
     out = a.dir / f"endmember_library_{a.year}.csv"
-    L = pd.read_csv(out)
+    L = pd.read_csv(out, low_memory=False)
     L = L[L.subclass != "dryland_shrub"]
     bc = [f"b{i + 1:03d}" for i in range(nb)]
     row = {"domain": a.domain, "class": "gv", "subclass": "dryland_shrub",
            "point_id": f"crowns_{a.year}_linked_median", "rank": 1, "stratum_only": True,
            "n_crowns": len(C), "angle_to_base": round(ang, 3)} | dict(zip(bc, med))
     pd.concat([L, pd.DataFrame([row])], ignore_index=True).to_csv(out, index=False)
-    logger.info("Appended to %s", out)
+    logger.info("Appended to %s; rerun pool_endmember_library.py to carry it into the variants", out)
     return 0
 
 
@@ -446,7 +574,8 @@ def pool(a) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("cmd", choices=["points", "extract", "link", "dryland", "pool"])
+    p.add_argument("cmd", choices=["points", "extract", "gain", "link", "dryland-points", "dryland-extract",
+                                       "dryland", "pool"])
     p.add_argument("--year", type=int, default=2018)
     p.add_argument("--base-year", type=int, default=2025)
     p.add_argument("--domain", default="CRBU")
@@ -456,6 +585,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="0 = link every base-year candidate; N > 0 = greedy subsample of N blocks")
     p.add_argument("--shift", default="0,0",
                    help="DY,DX whole-pixel offset (rows south, columns east) for the target-year read")
+    p.add_argument("--no-gain", action="store_true",
+                   help="link without the radiometric gain (raw target-year spectra)")
     p.add_argument("--homog-max", type=float, default=2.0,
                    help="sa3_mean (deg) at or below which a neighbourhood is homogeneous")
     p.add_argument("--workers", type=int, default=6)
@@ -480,7 +611,8 @@ def main() -> int:
     logging.basicConfig(level=a.log_level,
                         format="%(asctime)s  %(levelname)-7s  %(message)s", datefmt="%H:%M:%S")
     return {"points": points, "extract": extract, "link": link, "dryland": dryland,
-            "pool": pool}[a.cmd](a)
+            "pool": pool, "gain": gain, "dryland-points": dryland_points,
+            "dryland-extract": dryland_extract}[a.cmd](a)
 
 
 if __name__ == "__main__":
