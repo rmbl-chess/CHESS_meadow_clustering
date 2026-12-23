@@ -509,6 +509,32 @@ Outputs:
 - **Next:** stage 5 unmixing runs per mode on the CRBU plots and drone cells (2025), plus 2018 plots; compare the soil/NPV split and the 2018→2025 change on stable ground.
 - **2018 dryland row (2026-12-22, Hub `dryland-extract`):** 4 re-read 2025 CRBU crowns + 3 own 2018 crowns, gain-corrected. 6.5° from the 2025 CRBU crown median; NDVI 0.48 vs 0.59, consistent with 2018's low sagebrush-zone LAI. Carried into all three variants as a per-year stratum-only row.
 
+## Stage 4f: substrate sub-bundles (2026-12-22)
+
+User decision: soil and NPV stay separate in the plot-scale product. The NPV bias is to be fixed through library representation or the unmixing algorithm. This stage is the library lever.
+
+`code/python/build_substrate_bundles.py`: soil-class sub-bundles (`sub_soil_dark`, `sub_soil_mid`, `sub_gravel_talus`, `sub_rock_outcrop`, domain `all`) from the Task B labelled pixels. soil_light is left out: it already has near twins in the pool (0.9°).
+- **Why the pool misses them:** labelled dark soil has NDVI 0.36 (median), above the image soil pool's p99 of 0.24, so the stage-1 rules never picked it up. As with litter, NDVI is no purity test for dark substrate. Dark soil is 4.4° from the nearest soil candidate and 1.3° from the nearest NPV candidate.
+- **Green contamination:** on the litter purity scale (680 nm chlorophyll and 1200 nm water depths; 0 = in-situ soil, 1 = median herb), dark soil scores 0.33, rock outcrop 0.23, gravel 0.16 and mid soil 0.10, vs an image soil pool p95 of 0.14. Raw labelled pixels as soil endmembers let soil absorb GV (held-out GV bias +0.02 → −0.06).
+- **De-greening (default):** remove the smallest fraction f of the domain's median herb spectrum that brings both depths to 0.06 (the soil pool median): s = (x − f·g)/(1 − f). Median f is 0.02 (mid soil) to 0.10 (rock outcrop); 45 of 48 pixels qualify. GV bias stays at +0.01 to +0.02.
+- **Separability is the knob.** Leave-one-site-out CV (`cv`): 56 held-out plot cells vs drone, 98 mineral pixels, 19 litter/wood pixels.
+
+| Library | GV bias | NPV bias | Soil bias (r) | Mineral pixels soil / NPV | Litter+wood pixels NPV / soil |
+|---|---|---|---|---|---|
+| base 4c | +0.02 | +0.13 | −0.15 (0.65) | 0.66 / 0.25 | 0.87 / 0.06 |
+| de-greened, out-CoB ≤ 0.10 | +0.02 | +0.11 | −0.13 (0.65) | 0.69 / 0.22 | 0.86 / 0.07 |
+| de-greened, out-CoB ≤ 0.20 | +0.01 | +0.03 | −0.04 (0.71) | 0.76 / 0.16 | 0.66 / 0.26 |
+| raw, out-CoB ≤ 0.10 | −0.06 | +0.08 | −0.02 (0.49) | — | 0.83 / 0.08 |
+
+- **The step between 0.10 and 0.15 is a handful of pixels:** one dark soil (Snodgrass), one rock outcrop (SpringCreek) and three gravel pixels, each modelling 12–20% of the NPV pool. They fix the plot-cell soil bias but move about 0.2 of the labelled litter and wood pixels to soil. The overlap is real at the 4c RMSE (0.015), so the library alone can only trade one error for the other. The evidence is also thin (5 dark soils, 6 outcrops).
+- **Outputs:** `endmember_library_2025_substrate_out0.10.csv` (separable; 8 rows) and `..._out0.20.csv` (overlaps NPV; 13 rows). Each is the full 2025 library plus the sub-bundle rows.
+- **Next, the algorithm lever:**
+  - **SWIR-2 weighting:** cellulose and lignin absorption (2050–2200 nm) is where NPV and soil differ; uniform RMSE is dominated by VIS–NIR shape.
+  - **One endmember per class (MESMA):** model selection instead of bundle NNLS, which lets overlapping members share.
+  - **Stratified use:** sub-bundles only in open meadow and talus strata, like dryland_shrub. Labelled wood is mostly at SpringCreek, AlmontSouth and TrailCreek, so check whether those overlap the strata first.
+  - Optionally, a targeted second labelling round of dark and rough substrate.
+- **Decided next (2026-12-23), before the algorithm lever:** the user adds ad-hoc soil, rock, wood and NPV pixels picked on the mosaics at known surfaces, and does more curation of the endmember candidates. Then rerun the 4f CV to check whether the soil–NPV overlap is an artifact of the candidate pools and labels so far, or real spectral overlap.
+
 ## Drone pixel and cell test (2026-12-22)
 
 AOP 2025 spectra at the drone-labelled pixels and 3 × 3 cells (`extract_drone_pixels.py`, Hub), unmixed by bundle NNLS with GV/NPV/soil endmembers (stratum-only rows excluded). Exploratory script in the scratchpad, not in the repo.
