@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bundle member review</title>
+<style>
+  :root {
+    --bg: #f7f7f5; --panel: #fff; --ink: #1d1d1b; --muted: #6b6b66; --line: #deded8;
+    --keep: #2e7d32; --drop: #c62828; --unsure: #b7791f; --focus: #1f5fa8;
+    --band: rgba(31, 95, 168, .16); --pool: #1f5fa8; --member: #1d1d1b;
+    --other: #a0522d; --insitu: #2b8a3e;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+         color: var(--ink); background: var(--bg); height: 100vh; display: flex; flex-direction: column; }
+  header { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; padding: 8px 14px;
+           background: var(--panel); border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 15px; margin: 0 8px 0 0; }
+  header label { color: var(--muted); font-size: 12px; display: flex; gap: 4px; align-items: center; }
+  select, input, textarea, button { font: inherit; }
+  select, input[type=text] { padding: 3px 6px; border: 1px solid var(--line); border-radius: 4px; background: #fff; }
+  button { padding: 4px 10px; border: 1px solid var(--line); border-radius: 4px; background: #fff; cursor: pointer; }
+  button:hover { border-color: var(--muted); }
+  .progress { font-size: 12px; color: var(--muted); margin-left: auto; }
+  .progress b { color: var(--ink); }
+  main { flex: 1; display: flex; min-height: 0; }
+  nav { width: 300px; overflow-y: auto; background: var(--panel); border-right: 1px solid var(--line); }
+  nav .row { display: grid; grid-template-columns: 12px 30px 1fr auto; gap: 6px; align-items: center;
+             padding: 4px 10px; cursor: pointer; border-bottom: 1px solid #f0f0ec; font-size: 12.5px; }
+  nav .row:hover { background: #f3f3ef; }
+  nav .row.sel { background: #e7eef7; }
+  nav .row .pr { color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; }
+  nav .row .tag { color: var(--muted); font-size: 11px; }
+  nav .sep { padding: 6px 10px; font-size: 11px; text-transform: uppercase; letter-spacing: .04em;
+             color: var(--muted); background: #f3f3ef; border-bottom: 1px solid var(--line); }
+  .dot { width: 9px; height: 9px; border-radius: 50%; border: 1px solid var(--muted); }
+  .dot.keep { background: var(--keep); border-color: var(--keep); }
+  .dot.drop { background: var(--drop); border-color: var(--drop); }
+  .dot.unsure { background: var(--unsure); border-color: var(--unsure); }
+  section { flex: 1; overflow-y: auto; padding: 14px 18px 40px; }
+  h2 { margin: 0 0 4px; font-size: 18px; }
+  .meta { color: var(--muted); display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; }
+  .meta b { color: var(--ink); font-weight: 600; }
+  .warn { color: var(--unsure); font-weight: 600; }
+  .chips { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+  .chip { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; overflow: hidden;
+          font-size: 11.5px; width: 230px; }
+  .chip img { width: 100%; display: block; background: #333; aspect-ratio: 1; image-rendering: pixelated; }
+  .chip img.smooth { image-rendering: auto; }
+  .chip .cap { padding: 5px 7px; color: var(--muted); }
+  .grid2 { display: grid; grid-template-columns: minmax(440px, 1.4fr) minmax(280px, 1fr); gap: 16px; margin-top: 14px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; }
+  .card h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 6px; }
+  svg text { font-size: 11px; fill: var(--muted); }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; margin-top: 4px; }
+  .legend span::before { content: ""; display: inline-block; width: 16px; height: 0; margin-right: 5px;
+                         vertical-align: middle; border-top: 2px solid var(--c); }
+  .legend span.dash::before { border-top-style: dashed; }
+  .decide { display: flex; flex-direction: column; gap: 8px; }
+  .decide .btns { display: flex; gap: 8px; }
+  .decide .btns button { flex: 1; padding: 8px; font-weight: 600; }
+  .decide .btns button.on.keep { background: var(--keep); color: #fff; border-color: var(--keep); }
+  .decide .btns button.on.drop { background: var(--drop); color: #fff; border-color: var(--drop); }
+  .decide .btns button.on.unsure { background: var(--unsure); color: #fff; border-color: var(--unsure); }
+  textarea { width: 100%; min-height: 54px; padding: 6px; border: 1px solid var(--line); border-radius: 4px; resize: vertical; }
+  .hint { font-size: 12px; color: var(--muted); }
+  kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-bottom-width: 2px;
+        border-radius: 3px; padding: 0 4px; background: #fff; }
+  .xy { cursor: copy; } .xy:hover { color: var(--focus); text-decoration: underline; }
+  .mates { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .mate { width: 92px; font-size: 10.5px; color: var(--muted); cursor: pointer; text-align: center; }
+  .mate img { width: 92px; height: 92px; display: block; image-rendering: pixelated; background: #333;
+              border: 2px solid transparent; border-radius: 3px; }
+  .mate.cur img { border-color: var(--focus); }
+  .mate .d { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 3px; }
+  .mate .d.keep { background: var(--keep); } .mate .d.drop { background: var(--drop); }
+  .mate .d.unsure { background: var(--unsure); }
+  .toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: #222; color: #fff;
+           padding: 6px 12px; border-radius: 4px; font-size: 13px; opacity: 0; transition: opacity .2s; pointer-events: none; }
+  .toast.show { opacity: .92; }
+  .empty { color: var(--muted); padding: 40px; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Bundle member review</h1>
+  <label>Domain <select id="fDomain"></select></label>
+  <label>Subclass <select id="fSub"></select></label>
+  <label>Status <select id="fStatus">
+    <option value="">all</option><option value="pending">pending</option>
+    <option value="keep">keep</option><option value="drop">drop</option><option value="unsure">unsure</option>
+  </select></label>
+  <label>Sort <select id="fSort">
+    <option value="priority">priority</option>
+    <option value="bundle">domain, subclass, rank</option>
+  </select></label>
+  <label>Reviewer <input id="reviewer" type="text" size="8" placeholder="initials"></label>
+  <button id="btnExport">Export CSV</button>
+  <button id="btnImport">Import CSV</button>
+  <input id="fileImport" type="file" accept=".csv" hidden>
+  <div class="progress" id="progress"></div>
+</header>
+<main>
+  <nav id="list"></nav>
+  <section id="detail"></section>
+</main>
+<div class="toast" id="toast"></div>
+<script src="data.js"></script>
+<script>
+(() => {
+  const D = window.BUNDLE_DATA;
+  const KEY = `bundle_review_${D.year}`;
+  const state = JSON.parse(localStorage.getItem(KEY) || "{}");
+  const $ = id => document.getElementById(id);
+  const save = () => localStorage.setItem(KEY, JSON.stringify(state));
+  const toast = msg => { const t = $("toast"); t.textContent = msg; t.classList.add("show");
+                         clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove("show"), 1600); };
+  // drop reasons; "noise" = high-frequency / terrain-correction artifact (say the wavelengths in the note)
+  const REASONS = [["", "—"], ["mix_soil", "mixture: soil / rock showing"], ["mix_green", "mixture: green showing"],
+    ["noise", "spectral artifact / noise (note the nm range)"], ["shade", "shaded"],
+    ["wrong_class", "wrong class"], ["built", "built / road"], ["other", "other (see note)"]];
+  // committed decisions seed the page; anything newer in this browser wins
+  (D.prior || []).forEach(p => {
+    const k = `${p.domain}_${p.point_id}`;
+    if (!state[k] || (state[k].saved_at || "") < p.saved_at)
+      state[k] = { decision: p.decision, reason: p.reason || "", relabel: p.relabel || "",
+                   note: p.note || "", reviewer: p.reviewer || "", saved_at: p.saved_at };
+  });
+  $("reviewer").value = localStorage.getItem(KEY + "_reviewer") || "";
+  $("reviewer").addEventListener("change", e => localStorage.setItem(KEY + "_reviewer", e.target.value.trim()));
+
+  const byKey = Object.fromEntries(D.members.map(m => [m.key, m]));
+  const uniq = a => [...new Set(a)].sort();
+  const fill = (sel, vals) => { sel.innerHTML = `<option value="">all</option>` +
+                                vals.map(v => `<option>${v}</option>`).join(""); };
+  fill($("fDomain"), uniq(D.members.map(m => m.domain)));
+  fill($("fSub"), uniq(D.members.map(m => m.subclass)));
+
+  let view = [], cur = null;
+  const status = m => (state[m.key] && state[m.key].decision) || "pending";
+
+  function filtered() {
+    const f = { d: $("fDomain").value, s: $("fSub").value, st: $("fStatus").value };
+    let v = D.members.filter(m => (!f.d || m.domain === f.d) && (!f.s || m.subclass === f.s) &&
+                                  (!f.st || status(m) === f.st));
+    if ($("fSort").value === "bundle")
+      v = v.slice().sort((a, b) => a.domain.localeCompare(b.domain) || a.subclass.localeCompare(b.subclass) || a.rank - b.rank);
+    return v;
+  }
+
+  function renderList() {
+    view = filtered();
+    const byPri = $("fSort").value === "priority";
+    let html = "", sepDone = false;
+    view.forEach((m, i) => {
+      if (byPri && i === 0) html += `<div class="sep">first pass (top ${D.first_pass})</div>`;
+      if (byPri && !sepDone && m.prank > D.first_pass) { html += `<div class="sep">the rest</div>`; sepDone = true; }
+      html += `<div class="row${cur && m.key === cur.key ? " sel" : ""}" data-i="${i}">
+         <span class="dot ${status(m)}"></span><span class="pr">#${m.prank}</span>
+         <span>${m.domain} · ${m.subclass} <span class="tag">r${m.rank}</span></span>
+         <span class="tag">${m.drone ? "drone" : ""}</span></div>`;
+    });
+    $("list").innerHTML = html || `<div class="empty">No members match.</div>`;
+    const c = { keep: 0, drop: 0, unsure: 0 };
+    D.members.forEach(m => { const s = status(m); if (s in c) c[s]++; });
+    const fp = D.members.filter(m => m.prank <= D.first_pass && status(m) !== "pending").length;
+    $("progress").innerHTML = `first pass <b>${fp}</b>/${Math.min(D.first_pass, D.members.length)} · ` +
+      `all <b>${c.keep + c.drop + c.unsure}</b>/${D.members.length} · ${c.keep} keep · ${c.drop} drop · ${c.unsure} unsure`;
+  }
+  $("list").addEventListener("click", e => { const r = e.target.closest(".row"); if (r) select(view[+r.dataset.i]); });
+  ["fDomain", "fSub", "fStatus", "fSort"].forEach(id =>
+    $(id).addEventListener("change", () => { renderList(); if (!cur || !view.includes(cur)) select(view[0]); }));
+
+  // ---- spectra ---------------------------------------------------------------
+  let showOther = true, showInsitu = true;
+  function chart(m) {
+    const W = 580, H = 280, L = 42, R = 10, T = 10, B = 28, wl = D.wl;
+    const p = D.pools[`${m.domain}|${m.subclass}`];
+    const x = w => L + (w - 400) / (2400 - 400) * (W - L - R);
+    const scaleTo = s => { let a = 0, b = 0; s.forEach((v, i) => { const t = m.spec[i];
+                           if (v != null && t != null) { a += v * t; b += v * v; } }); return b > 0 ? a / b : 1; };
+    const lines = [];
+    if (showOther) { const k = scaleTo(m.other.spec);
+      lines.push({ s: m.other.spec.map(v => v == null ? null : v * k), c: "var(--other)", dash: true, k }); }
+    if (showInsitu && m.insitu) { const k = scaleTo(m.insitu.spec);
+      lines.push({ s: m.insitu.spec.map(v => v == null ? null : v * k), c: "var(--insitu)", dash: true, k }); }
+    let ymax = 0;
+    [p.p90, m.spec, ...lines.map(l => l.s)].forEach(a => a.forEach(v => { if (v != null) ymax = Math.max(ymax, v); }));
+    ymax = Math.max(0.05, ymax * 1.05);
+    const y = v => H - B - v / ymax * (H - T - B);
+    const segs = arr => { let d = "", pen = false;
+      arr.forEach((v, i) => { const gap = i > 0 && wl[i] - wl[i - 1] > 12;
+        if (v == null || gap) pen = false; if (v == null) return;
+        d += (pen ? "L" : "M") + x(wl[i]).toFixed(1) + "," + y(v).toFixed(1); pen = true; });
+      return d; };
+    let band = "", runs = [], run = [];
+    wl.forEach((w, i) => { const gap = i > 0 && w - wl[i - 1] > 12;
+      if (gap || p.p10[i] == null || p.p90[i] == null) { if (run.length) runs.push(run); run = []; }
+      if (p.p10[i] != null && p.p90[i] != null) run.push(i); });
+    if (run.length) runs.push(run);
+    runs.forEach(r => { band += "M" + r.map(i => x(wl[i]).toFixed(1) + "," + y(p.p90[i]).toFixed(1)).join("L") +
+      "L" + r.slice().reverse().map(i => x(wl[i]).toFixed(1) + "," + y(p.p10[i]).toFixed(1)).join("L") + "Z"; });
+    const step = ymax > 0.6 ? 0.2 : ymax > 0.3 ? 0.1 : 0.05;
+    const ty = []; for (let v = 0; v <= ymax; v += step) ty.push(+v.toFixed(2));
+    return `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Member spectrum">
+      ${ty.map(v => `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="#eee"/>
+                     <text x="${L - 6}" y="${y(v) + 4}" text-anchor="end">${v}</text>`).join("")}
+      ${[400, 800, 1200, 1600, 2000, 2400].map(w => `<text x="${x(w)}" y="${H - 8}" text-anchor="middle">${w}</text>`).join("")}
+      <rect x="${x(2000)}" y="${T}" width="${x(2200) - x(2000)}" height="${H - T - B}" fill="rgba(0,0,0,.035)"/>
+      <path d="${band}" fill="var(--band)" stroke="none"/>
+      <path d="${segs(p.p50)}" fill="none" stroke="var(--pool)" stroke-width="1.2" opacity=".7"/>
+      ${lines.map(l => `<path d="${segs(l.s)}" fill="none" stroke="${l.c}" stroke-width="1.4" stroke-dasharray="5 3"/>`).join("")}
+      <path d="${segs(m.spec)}" fill="none" stroke="var(--member)" stroke-width="2"/>
+    </svg>
+    <div class="legend">
+      <span style="--c: var(--member)">this member</span>
+      <span style="--c: var(--pool)">${m.domain} ${m.subclass} pool median, p10–p90 (n ${p.n})</span>
+      ${showOther ? `<span class="dash" style="--c: var(--other)">nearest ${m.other.cls} candidate (${m.other.subclass}) · ${m.other.angle}° (scaled)</span>` : ""}
+      ${showInsitu && m.insitu ? `<span class="dash" style="--c: var(--insitu)">in-situ ${m.mat} ${m.insitu.id} · ${m.mat_angle}° (scaled)</span>` : ""}
+    </div>
+    <div class="hint">Shaded: 2000–2200 nm, the cellulose/lignin feature (CAI).
+      <label><input type="checkbox" id="tOther" ${showOther ? "checked" : ""}> nearest ${m.other.cls}</label>
+      <label><input type="checkbox" id="tInsitu" ${showInsitu ? "checked" : ""}> in-situ</label></div>`;
+  }
+
+  // ---- detail ----------------------------------------------------------------
+  const v = (x, s = "") => x == null ? "–" : x + s;
+  function select(m) {
+    cur = m || null;
+    renderList();
+    if (!m) { $("detail").innerHTML = `<div class="empty">No member selected.</div>`; return; }
+    const s = state[m.key] || {};
+    const mates = D.mates[`${m.domain}|${m.subclass}`] || [];
+    const greenWarn = m.green != null && m.green > 0.10;
+    $("detail").innerHTML = `
+      <h2>${m.domain} · ${m.subclass} · rank ${m.rank} <span class="hint">#${m.pid} · priority ${m.prank}</span></h2>
+      <div class="meta">
+        <span class="xy" data-xy="${m.x}, ${m.y}">${m.x}, ${m.y}</span>
+        <span>${m.lc} · <b>${v(m.dem)}</b> m · slope ${v(m.slope, "°")} · cos i ${v(m.cos_i)}</span>
+        <span>CHM <b>${v(m.chm)}</b> m</span>
+        <span>NDVI <b>${v(m.ndvi)}</b> · CAI <b>${v(m.cai)}</b> · NDLI ${v(m.ndli)}</span>
+        <span class="${greenWarn ? "warn" : ""}">green <b>${v(m.green)}</b> (0 litter, 1 herb)</span>
+        <span>3×3 purity <b>${v(m.sa3, "°")}</b></span>
+        ${m.mat ? `<span>in-situ <b>${m.mat}</b> ${v(m.mat_angle, "°")}${m.amb ? ` <span class="warn">ambiguous</span>` : ""}</span>` : ""}
+        <span>source ${m.source}</span>
+      </div>
+      <div class="chips">
+        <div class="chip"><img src="chips/${m.key}_ctx.png" onerror="this.style.visibility='hidden'">
+          <div class="cap">AOP true colour, ${D.chip.ctx} m; box = 3×3</div></div>
+        <div class="chip"><img src="chips/${m.key}_zoom.png" onerror="this.style.visibility='hidden'">
+          <div class="cap">AOP true colour, ${D.chip.zoom} m; box = the pixel</div></div>
+        <div class="chip"><img src="chips/${m.key}_cai.png" onerror="this.style.visibility='hidden'">
+          <div class="cap">CAI, ${D.chip.zoom} m: brown soil-like (&lt;0), teal NPV-like (&gt;0)</div></div>
+        ${m.drone ? `
+        <div class="chip"><img class="smooth" src="chips/${m.key}_drgb.jpg" onerror="this.style.visibility='hidden'">
+          <div class="cap">drone RGB ${m.drone}, 5 m at 1 cm (2025; centre = pixel)</div></div>
+        <div class="chip"><img class="smooth" src="chips/${m.key}_dchm.jpg" onerror="this.style.visibility='hidden'">
+          <div class="cap">drone CHM 0–1.5 m</div></div>` : ""}
+      </div>
+      <div class="grid2">
+        <div class="card"><h3>Spectrum</h3><div id="chart">${chart(m)}</div></div>
+        <div class="card decide">
+          <h3>Decision</h3>
+          <div class="btns">
+            <button class="keep ${s.decision === "keep" ? "on" : ""}" data-d="keep">Keep <kbd>a</kbd></button>
+            <button class="drop ${s.decision === "drop" ? "on" : ""}" data-d="drop">Drop <kbd>r</kbd></button>
+            <button class="unsure ${s.decision === "unsure" ? "on" : ""}" data-d="unsure">Unsure <kbd>u</kbd></button>
+          </div>
+          <label class="hint">Reason (for drop or unsure; feeds the rule fixes)
+            <select id="reason" style="width:100%">${REASONS.map(([v, t], i) =>
+              `<option value="${v}"${(s.reason || "") === v ? " selected" : ""}>${i ? i + " · " : ""}${t}</option>`).join("")}</select></label>
+          <label class="hint">Relabel (optional; a subclass moves it to that pool)
+            <input id="relabel" type="text" list="labels" value="${s.relabel || ""}" style="width:100%">
+            <datalist id="labels">${[...D.subclasses, "mixed", "shadow", "built"].map(x => `<option value="${x}">`).join("")}</datalist></label>
+          <label class="hint">Note (what you see: e.g. litter over dark soil, shaded rock, dead shrub)
+            <textarea id="note">${s.note || ""}</textarea></label>
+          <div class="hint">${s.saved_at ? `saved ${s.saved_at.replace("T", " ").slice(0, 16)}${s.reviewer ? " by " + s.reviewer : ""}` : "not reviewed"}</div>
+          <div class="hint">Drop a member whose pixel is visibly mixed or not its class: soil showing
+            through litter, shaded rock or soil, green showing, built surfaces. <kbd>j</kbd>/<kbd>k</kbd>
+            next/previous · <kbd>n</kbd> next pending · <kbd>1</kbd>–<kbd>7</kbd> drop with that reason · click coordinates to copy (EPSG:32613).</div>
+          <div class="hint">Wrong-class share absorbed in the drone test: pixels ${v(m.take_px)} ·
+            cells ${v(m.take_cell)} (orders the queue; decide from the imagery and spectrum)</div>
+        </div>
+      </div>
+      <div class="card" style="margin-top:14px"><h3>Bundle: ${m.domain} ${m.subclass} (${mates.length} members, by rank; 11 m zoom)</h3>
+        <div class="mates">${mates.map(k => { const o = byKey[k];
+          const st = o ? status(o) : "";
+          return `<div class="mate${k === m.key ? " cur" : ""}" data-k="${k}">
+            <img src="chips/${k}_zoom.png" onerror="this.style.visibility='hidden'">
+            <span class="d ${st}"></span>r${o ? o.rank : "?"}${o && o.prank <= D.first_pass ? " ·1st" : ""}</div>`; }).join("")}</div></div>`;
+    $("detail").querySelectorAll(".btns button").forEach(b => b.addEventListener("click", () => decide(b.dataset.d)));
+    $("reason").addEventListener("change", () => store({}));
+    $("relabel").addEventListener("change", () => store({}));
+    $("note").addEventListener("change", () => store({}));
+    $("detail").querySelectorAll(".xy").forEach(el => el.addEventListener("click", () =>
+      navigator.clipboard.writeText(el.dataset.xy).then(() => toast("Copied " + el.dataset.xy))));
+    $("detail").querySelectorAll(".mate").forEach(el => el.addEventListener("click", () => {
+      const o = byKey[el.dataset.k]; if (o) select(o); }));
+    $("detail").scrollTop = 0;
+  }
+
+  function store(extra) {
+    if (!cur) return;
+    const prev = state[cur.key] || {};
+    state[cur.key] = { ...prev, ...extra, reason: extra.reason ?? $("reason").value, relabel: $("relabel").value.trim(),
+                       note: $("note").value.trim(),
+                       reviewer: $("reviewer").value.trim(), saved_at: new Date().toISOString() };
+    save();
+  }
+  function decide(d) {
+    store({ decision: d });
+    toast(`${cur.domain} ${cur.subclass} r${cur.rank}: ${d}`);
+    select(nextPending(1) || cur);
+  }
+  function nextPending(dir) {
+    const i = view.indexOf(cur);
+    for (let k = 1; k <= view.length; k++) {
+      const m = view[(i + dir * k + view.length) % view.length];
+      if (status(m) === "pending") return m;
+    }
+    return null;
+  }
+  document.addEventListener("change", e => {
+    if (e.target.id === "tOther") { showOther = e.target.checked; $("chart").innerHTML = chart(cur); }
+    if (e.target.id === "tInsitu") { showInsitu = e.target.checked; $("chart").innerHTML = chart(cur); }
+  });
+  document.addEventListener("keydown", e => {
+    if (["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName)) return;
+    const i = view.indexOf(cur);
+    if (e.key === "a") decide("keep");
+    else if (e.key === "r") decide("drop");
+    else if (e.key === "u") decide("unsure");
+    else if (e.key === "j" || e.key === "ArrowDown") select(view[Math.min(i + 1, view.length - 1)]);
+    else if (e.key === "k" || e.key === "ArrowUp") select(view[Math.max(i - 1, 0)]);
+    else if (e.key === "n") select(nextPending(1) || cur);
+    else if (/^[1-7]$/.test(e.key)) { const [r, t] = REASONS[+e.key]; store({ decision: "drop", reason: r });
+      toast(`${cur.domain} ${cur.subclass} r${cur.rank}: drop (${t})`); select(nextPending(1) || cur); }
+    else return;
+    e.preventDefault();
+  });
+
+  // ---- CSV in / out ----------------------------------------------------------
+  const COLS = ["domain", "class", "subclass", "point_id", "decision", "reason", "relabel", "note", "reviewer",
+                "saved_at"];
+  const q = x => { x = x == null ? "" : String(x); return /[",\n]/.test(x) ? `"${x.replace(/"/g, '""')}"` : x; };
+  $("btnExport").addEventListener("click", () => {
+    const rows = D.members.filter(m => state[m.key] && state[m.key].decision).map(m => {
+      const s = state[m.key];
+      return [m.domain, m.cls, m.subclass, m.pid, s.decision, s.reason, s.relabel, s.note, s.reviewer,
+              s.saved_at].map(q).join(",");
+    });
+    const blob = new Blob([COLS.join(",") + "\n" + rows.join("\n") + "\n"], { type: "text/csv" });
+    const a = document.createElement("a");
+    const who = ($("reviewer").value.trim() || "anon").replace(/\W+/g, "_");
+    a.href = URL.createObjectURL(blob);
+    a.download = `bundle_decisions_${D.year}_${D.classes.join("-")}_${who}_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    toast(`Exported ${rows.length} decisions`);
+  });
+  function parseCSV(text) {
+    const rows = []; let row = [], f = "", inq = false;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (inq) { if (ch === '"') { if (text[i + 1] === '"') { f += '"'; i++; } else inq = false; } else f += ch; }
+      else if (ch === '"') inq = true;
+      else if (ch === ",") { row.push(f); f = ""; }
+      else if (ch === "\n" || ch === "\r") { if (ch === "\r" && text[i + 1] === "\n") i++; row.push(f); rows.push(row); row = []; f = ""; }
+      else f += ch;
+    }
+    if (f || row.length) { row.push(f); rows.push(row); }
+    return rows.filter(r => r.length > 1 || r[0]);
+  }
+  $("btnImport").addEventListener("click", () => $("fileImport").click());
+  $("fileImport").addEventListener("change", async e => {
+    const file = e.target.files[0]; if (!file) return;
+    const rows = parseCSV(await file.text()); const head = rows.shift();
+    const ix = Object.fromEntries(head.map((h, i) => [h, i]));
+    let n = 0;
+    rows.forEach(r => {
+      const k = `${r[ix.domain]}_${r[ix.point_id]}`;
+      const prev = state[k];
+      if (prev && prev.saved_at && prev.saved_at > r[ix.saved_at]) return;
+      state[k] = { decision: r[ix.decision], reason: (ix.reason != null && r[ix.reason]) || "",
+                   relabel: r[ix.relabel] || "", note: r[ix.note] || "",
+                   reviewer: r[ix.reviewer] || "", saved_at: r[ix.saved_at] };
+      n++;
+    });
+    save(); renderList(); select(cur); toast(`Imported ${n} decisions`);
+    e.target.value = "";
+  });
+
+  renderList();
+  select(view.find(m => status(m) === "pending") || view[0]);
+})();
+</script>
+</body>
+</html>

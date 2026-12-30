@@ -14,12 +14,18 @@ unmixing validation and the substrate / dryland-shrub endmembers
              cells.csv          Task A: 3x3 m AOP-aligned cells for point
                                 intercept (5x5 points, 0.6 m spacing)
              pixels.csv         Task B: 1 m AOP pixels of bare substrate / NPV
+  sample-sub         subs.csv     Task C: 1 m AOP pixels for point-intercept
+                                  substrate fractions (4x4 points, 0.25 m),
+                                  stratified by AOP CAI x drone green, plus the
+                                  NPV / soil library candidates inside the
+                                  footprints (own command, so A and B stay put)
   build    chips (RGB and CHM, 5x5 m at 1 cm per pixel, registered) + page
              index.html, data.js, chips/
   apply    exported label CSVs -> results
              drone_cells_<Y>.csv   per-cell point fractions (+ field cover for
                                    plot-centred cells)
              drone_pixels_<Y>.csv  per-pixel substrate / NPV labels
+             drone_substrate_<Y>.csv  Task C per-pixel point fractions
 
 Registration: drone RGB is box-averaged onto the AOP 1 m grid at a range of
 sub-metre shifts (0.25 m steps to +-4 m, then 0.125 m); the shift with the
@@ -34,6 +40,7 @@ Drone summaries are prescreen heuristics, not labels: green = excess green >
 
   python code/python/build_drone_review.py prepare --workers 4
   python code/python/build_drone_review.py sample
+  python code/python/build_drone_review.py sample-sub
   python code/python/build_drone_review.py build
   python code/python/build_drone_review.py apply drone_labels_*.csv
 
@@ -78,6 +85,15 @@ DRYLAND_TAXA = ["Artemisia tridentata", "Artemisia cana", "Chrysothamnus viscidi
                 "Chrysothamnus depressus", "Ericameria nauseosa", "Purshia tridentata"]
 CELL_LABELS = {"1": "gv", "2": "dryland_shrub", "3": "npv", "4": "soil", "5": "rock",
                "6": "shadow", "7": "other"}
+SUB_OFFSETS = (-0.375, -0.125, 0.125, 0.375)        # Task C: 4x4 points in the 1 m pixel
+SUB_LABELS = {"1": "gv", "2": "litter", "3": "wood", "4": "soil", "5": "rock", "6": "lichen",
+              "7": "shadow", "8": "other"}
+# Task C strata: AOP CAI (soil-like < -0.005 < ambiguous < 0.01 < NPV-like < 0.03 < strong NPV)
+# x drone green at 12.5 cm (< 0.1 bare, 0.1-0.35 partly green)
+SUB_CAI = (-np.inf, -0.005, 0.01, 0.03, np.inf)
+SUB_GREEN = (0.0, 0.1, 0.35)
+INDICES_URL = ("https://rmbl-chess-data.s3.us-east-2.amazonaws.com/AOP/spectrometer/derived/"
+               "indices_v1/{d}_{y}_indices_v1.tif")
 PIXEL_LABELS = {"1": "soil_dark", "2": "soil_mid", "3": "soil_light", "4": "gravel_talus",
                 "5": "rock_outcrop", "6": "litter", "7": "wood", "8": "mixed", "0": "reject"}
 
@@ -399,11 +415,8 @@ def pick_spaced(cand: pd.DataFrame, n: int, min_dist: float, taken: list, rng) -
     return cand.loc[out]
 
 
-def sample(a: argparse.Namespace) -> int:
-    out = a.out
-    z = load_sites(out)
-    rng = np.random.RandomState(a.seed)
-    ds_classes = dryland_classes()
+def pixel_pool(z: dict) -> pd.DataFrame:
+    """Every AOP pixel whose 5x5 m chip is fully inside a footprint with drone cover."""
     pix = []
     for s, d in z.items():
         w = window_stats(d)
@@ -419,6 +432,15 @@ def sample(a: argparse.Namespace) -> int:
         pix.append(t)
     P = pd.concat(pix, ignore_index=True)
     logger.info("%d candidate AOP pixels (5x5 m fully inside a footprint with drone cover)", len(P))
+    return P
+
+
+def sample(a: argparse.Namespace) -> int:
+    out = a.out
+    z = load_sites(out)
+    rng = np.random.RandomState(a.seed)
+    ds_classes = dryland_classes()
+    P = pixel_pool(z)
     P["mapcls"] = -1
     for dom, g in P.groupby("domain"):
         P.loc[g.index, "mapcls"] = map_class(dom, g.x.to_numpy(), g.y.to_numpy())
@@ -510,6 +532,79 @@ def sample(a: argparse.Namespace) -> int:
     return 0
 
 
+def aop_index(P: pd.DataFrame, name: str, year: int) -> np.ndarray:
+    """One indices_v1 band at the pool pixels, one window read per site."""
+    import rasterio
+    from rasterio.windows import from_bounds
+    v = np.full(len(P), np.nan, np.float32)
+    for (dom, s), g in P.groupby(["domain", "site"]):
+        with rasterio.open("/vsicurl/" + INDICES_URL.format(d=dom, y=year)) as src:
+            b = src.descriptions.index(name) + 1
+            x0, x1, y0, y1 = g.x.min() - 0.5, g.x.max() + 0.5, g.y.min() - 0.5, g.y.max() + 0.5
+            win = from_bounds(x0, y0, x1, y1, src.transform).round_offsets().round_lengths()
+            arr = src.read(b, window=win, masked=True, boundless=True).astype(np.float32).filled(np.nan)
+            arr *= src.scales[b - 1]
+            t = src.window_transform(win)
+        c = np.floor((g.x.to_numpy() - t.c) / t.a).astype(int)
+        r = np.floor((g.y.to_numpy() - t.f) / t.e).astype(int)
+        ok = (r >= 0) & (r < arr.shape[0]) & (c >= 0) & (c < arr.shape[1])
+        vals = np.full(len(g), np.nan, np.float32)
+        vals[ok] = arr[r[ok], c[ok]]
+        v[P.index.get_indexer(g.index)] = vals
+    return v
+
+
+def sample_sub(a: argparse.Namespace) -> int:
+    """Task C: substrate point-intercept pixels, independent of the candidate rules."""
+    out = a.out
+    z = load_sites(out)
+    rng = np.random.RandomState(a.seed + 3)
+    P = pixel_pool(z)
+    # no live canopy above the pixel (shrub / tree crowns are the dead-crown pools' job)
+    pool = P[(P.ndvi < 0.45) & (P.green1 < SUB_GREEN[-1]) & (P.rel1 < 0.3) & (P.shadow1 < 0.3)].copy()
+    pool["cai"] = aop_index(pool, "cai", a.year)
+    pool = pool[np.isfinite(pool.cai)]
+    pool["cai_bin"] = pd.cut(pool.cai, SUB_CAI, labels=False, right=False)
+    pool["green_bin"] = pd.cut(pool.green1, SUB_GREEN, labels=False, right=False)
+    pool["stratum"] = [f"cai{c}_g{g}" for c, g in zip(pool.cai_bin, pool.green_bin)]
+    logger.info("Task C pool %d pixels; by domain x stratum:\n%s", len(pool),
+                pool.groupby(["domain", "stratum"]).size().unstack(fill_value=0).to_string())
+    taken: list = []
+    picks = []
+    # library candidates inside the footprints first: litter / lichen all, soil capped per site
+    lib = pd.read_parquet(Path("data/derived/endmembers") / f"endmember_review_{a.year}.parquet",
+                          columns=["point_id", "domain", "class", "subclass", "source", "review_keep",
+                                   "x_utm", "y_utm"])
+    lib = lib[lib.review_keep & lib["class"].isin(["npv", "soil"]) & (lib.source == "rule")
+              & ~lib.subclass.isin(["wood", "wood_crown"])]
+    key = P.x.round(1).astype(str) + "_" + P.y.round(1).astype(str)
+    lib["k"] = lib.x_utm.round(1).astype(str) + "_" + lib.y_utm.round(1).astype(str)
+    hit = P.assign(k=key).merge(lib[["k", "point_id", "class", "subclass"]], on="k")
+    if len(hit):
+        hit["cai"] = aop_index(hit, "cai", a.year)
+        hit["stratum"] = "cand_" + hit.subclass
+        soil = hit["class"] == "soil"
+        hs = hit[soil].sample(frac=1, random_state=rng)
+        hit = pd.concat([hit[~soil], hs[hs.groupby(["site", "subclass"]).cumcount() < a.n_soil_cand_per_site]])
+        picks.append(pick_spaced(hit, len(hit), 2, taken, rng))
+    for (dom, st), g in pool.groupby(["domain", "stratum"]):
+        # spread across sites: cap each site's share of the stratum
+        g = g.sample(frac=1, random_state=rng)
+        g = g[g.groupby("site").cumcount() < max(2, a.n_sub_stratum // 3)]
+        picks.append(pick_spaced(g, a.n_sub_stratum, 3, taken, rng))
+    X = pd.concat(picks, ignore_index=True)
+    X["sub_id"] = [f"S{i:03d}" for i in range(1, len(X) + 1)]
+    for c in ("point_id", "class", "subclass"):
+        if c not in X:
+            X[c] = None
+    X = X[["sub_id", "site", "domain", "stratum", "x", "y", "ndvi", "cai", "vis", "green1", "shadow1",
+           "rel1", "point_id", "class", "subclass"]]
+    X.to_csv(out / "subs.csv", index=False)
+    logger.info("Task C: %d pixels (%d library candidates) -> %s\n%s", len(X), X.point_id.notna().sum(),
+                out / "subs.csv", X.groupby(["stratum", "domain"]).size().unstack(fill_value=0).to_string())
+    return 0
+
+
 # ---------------------------------------------------------------- build
 
 def chm_colour(h: np.ndarray) -> np.ndarray:
@@ -552,7 +647,9 @@ def build(a: argparse.Namespace) -> int:
     (out / "chips").mkdir(exist_ok=True)
     C["chip"] = [chip_key(r.site, r.x, r.y) for r in C.itertuples()]
     X["chip"] = [chip_key(r.site, r.x, r.y) for r in X.itertuples()]
-    jobs = list({(r.chip, r.site, r.x, r.y) for df in (C, X) for r in df.itertuples()})
+    S = pd.read_csv(out / "subs.csv") if (out / "subs.csv").exists() else pd.DataFrame(columns=["sub_id", "site", "x", "y"])
+    S["chip"] = [chip_key(r.site, r.x, r.y) for r in S.itertuples()]
+    jobs = list({(r.chip, r.site, r.x, r.y) for df in (C, X, S) for r in df.itertuples()})
 
     def work(j):
         i, s, x, y = j
@@ -570,6 +667,7 @@ def build(a: argparse.Namespace) -> int:
     rng = np.random.RandomState(a.seed)
     qa_c = set(C.cell_id.sample(frac=a.qa_frac, random_state=rng))
     qa_p = set(X.pixel_id.sample(frac=a.qa_frac, random_state=rng))
+    qa_s = set(S.sub_id.sample(frac=a.qa_frac, random_state=np.random.RandomState(a.seed + 3)))
 
     def clean(d):
         return {k: (None if isinstance(v, float) and not np.isfinite(v) else
@@ -578,18 +676,20 @@ def build(a: argparse.Namespace) -> int:
     data = dict(
         built=time.strftime("%Y-%m-%d %H:%M"), chip_half=CHIP_HALF, chip_px=CHIP_PX,
         point_offsets=POINT_OFFSETS, cell_labels=CELL_LABELS, pixel_labels=PIXEL_LABELS,
+        sub_offsets=SUB_OFFSETS, sub_labels=SUB_LABELS,
+        subs=[clean(dict(r._asdict(), qa=r.sub_id in qa_s)) for r in S.itertuples(index=False)],
         cells=[clean(dict(r._asdict(), qa=r.cell_id in qa_c)) for r in C.drop(columns=[]).itertuples(index=False)],
         pixels=[clean(dict(r._asdict(), qa=r.pixel_id in qa_p)) for r in X.itertuples(index=False)],
         sites=info.reset_index()[["site", "offset_e", "offset_n", "r_best"]].to_dict("records"))
-    for rec in data["cells"] + data["pixels"]:
+    for rec in data["cells"] + data["pixels"] + data["subs"]:
         for k, v in list(rec.items()):
             if isinstance(v, (np.integer, np.bool_)):
                 rec[k] = v.item()
     (out / "data.js").write_text("window.DRONE_DATA = " +
                                  json.dumps(data, separators=(",", ":"), allow_nan=False) + ";\n")
     shutil.copy(TEMPLATE, out / "index.html")
-    logger.info("Wrote %s (%d cells, %d pixels; QA %d + %d)", out / "index.html", len(C), len(X),
-                len(qa_c), len(qa_p))
+    logger.info("Wrote %s (%d cells, %d pixels, %d substrate pixels; QA %d + %d + %d)", out / "index.html",
+                len(C), len(X), len(S), len(qa_c), len(qa_p), len(qa_s))
     return 0
 
 
@@ -623,6 +723,25 @@ def apply(a: argparse.Namespace) -> int:
     resp.to_csv(out / f"drone_pixels_{a.year}.csv", index=False)
     logger.info("pixels: %d of %d labelled: %s", resp.label.notna().sum(), len(X),
                 resp.label.value_counts().to_dict())
+    if (out / "subs.csv").exists():
+        S = pd.read_csv(out / "subs.csv")
+        sl = lab[(lab.task == "sub") & (lab["pass"] == "main")]
+        cnt = sl.pivot_table(index="item_id", columns="label", values="point", aggfunc="count", fill_value=0)
+        for k in SUB_LABELS.values():
+            if k not in cnt:
+                cnt[k] = 0
+        n = cnt.sum(1)
+        fr = cnt.div(n, axis=0).add_prefix("drone_")
+        fr["n_points"] = n
+        sunlit = n - cnt["shadow"] - cnt["other"]
+        for k in ("gv", "litter", "wood", "soil", "rock", "lichen"):
+            fr[f"drone_{k}_sunlit"] = cnt[k] / sunlit.replace(0, np.nan)
+        notes = sl.groupby("item_id").note.last()
+        res = S.merge(fr, left_on="sub_id", right_index=True, how="left").merge(
+            notes.rename("note"), left_on="sub_id", right_index=True, how="left")
+        res.to_csv(out / f"drone_substrate_{a.year}.csv", index=False)
+        logger.info("substrate pixels: %d of %d fully labelled -> %s",
+                    res.n_points.eq(len(SUB_OFFSETS) ** 2).sum(), len(S), out / f"drone_substrate_{a.year}.csv")
     # QA agreement
     q = lab[lab["pass"] == "qa"]
     if len(q):
@@ -656,6 +775,9 @@ def build_parser() -> argparse.ArgumentParser:
     sa.add_argument("--n-pixels", type=int, default=360)
     sa.add_argument("--n-dryland-pool", type=int, default=600,
                     help="Dryland candidate cells whose shrub cover is measured for the tertiles.")
+    ss = sp.add_parser("sample-sub")
+    ss.add_argument("--n-sub-stratum", type=int, default=12, help="Task C pixels per domain x stratum.")
+    ss.add_argument("--n-soil-cand-per-site", type=int, default=2)
     bu = sp.add_parser("build")
     bu.add_argument("--workers", type=int, default=8)
     bu.add_argument("--qa-frac", type=float, default=0.10)
@@ -668,7 +790,7 @@ def main() -> int:
     a = build_parser().parse_args()
     logging.basicConfig(level=a.log_level, format="%(asctime)s  %(levelname)-7s  %(message)s",
                         datefmt="%H:%M:%S")
-    return {"prepare": prepare, "sample": sample, "build": build, "apply": apply}[a.cmd](a)
+    return {"prepare": prepare, "sample": sample, "sample-sub": sample_sub, "build": build, "apply": apply}[a.cmd](a)
 
 
 if __name__ == "__main__":

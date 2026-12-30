@@ -43,7 +43,7 @@
 <header>
   <h1>Drone labelling</h1>
   <div class="tabs" id="tabs">
-    <button data-m="cell">A · Cells</button><button data-m="pixel">B · Pixels</button><button data-m="cell-qa">QA cells</button><button data-m="pixel-qa">QA pixels</button>
+    <button data-m="cell">A · Cells</button><button data-m="pixel">B · Pixels</button><button data-m="sub">C · Substrate</button><button data-m="cell-qa">QA cells</button><button data-m="pixel-qa">QA pixels</button><button data-m="sub-qa">QA substrate</button>
   </div>
   <label>Reviewer <input type="text" id="reviewer" placeholder="initials"></label>
   <button class="btn" id="export">Export CSV</button>
@@ -58,7 +58,7 @@
   </div>
   <div id="side">
     <div class="card"><h2>Labels</h2><div class="keys" id="keys"></div></div>
-    <div class="card" id="loupecard"><h2>Loupe (1.2 m around the point)</h2><canvas id="loupe" width="240" height="240"></canvas></div>
+    <div class="card" id="loupecard"><h2 id="loupehead">Loupe</h2><canvas id="loupe" width="240" height="240"></canvas></div>
     <div class="card"><h2>Item</h2><table class="info" id="info"></table><div class="counts" id="counts"></div>
       <div id="notewrap"><p class="hint" style="margin:8px 0 4px">Note</p><textarea id="note"></textarea></div></div>
     <div class="card hint" id="help"></div>
@@ -71,34 +71,40 @@
   const KEY = "drone_review_2025";
   const COL = { gv:"#2e9d3a", dryland_shrub:"#7a8fb8", npv:"#c9a23a", soil:"#a0522d", rock:"#9a9a9a", shadow:"#222", other:"#d23cd2",
                 soil_dark:"#5a3a22", soil_mid:"#8b5a2b", soil_light:"#d2b48c", gravel_talus:"#8c8c8c", rock_outcrop:"#bdbdbd",
-                litter:"#c9a23a", wood:"#7b4f2c", mixed:"#e08ab0", reject:"#d23c3c" };
+                litter:"#c9a23a", wood:"#7b4f2c", lichen:"#3fb7b0", mixed:"#e08ab0", reject:"#d23c3c" };
   const NAMES = { gv:"green veg (herb, forb, other shrub, tree)", dryland_shrub:"dryland shrub (sage / rabbitbrush / bitterbrush, live)",
                   npv:"NPV (litter, standing dead, wood)", soil:"soil (fine, < ~5 cm)", rock:"rock / gravel (clasts ≳ 5 cm)",
                   shadow:"shadow (material unclear)", other:"other (water, snow, built)",
                   soil_dark:"soil — dark", soil_mid:"soil — mid", soil_light:"soil — light", gravel_talus:"gravel / talus",
-                  rock_outcrop:"rock outcrop", litter:"litter", wood:"wood", mixed:"mixed (no single material ≥ ~80%)", reject:"reject (misregistered, veg, unclear)" };
-  const PTS = []; for (const dy of [...D.point_offsets].reverse()) for (const dx of D.point_offsets) PTS.push([dx, dy]);
+                  rock_outcrop:"rock outcrop", litter:"litter / dead herbaceous", wood:"wood (stems, logs, bark)",
+                  lichen:"lichen / moss", mixed:"mixed (no single material ≥ ~80%)", reject:"reject (misregistered, veg, unclear)" };
+  const grid = o => { const g = []; for (const dy of [...o].reverse()) for (const dx of o) g.push([dx, dy]); return g; };
+  const PTSET = { cell: grid(D.point_offsets), sub: grid(D.sub_offsets || []) };
+  const BOX = { cell: 1.5, sub: 0.5 };                 // half-width (m) of the labelled square
+  const LOUPE = { cell: 0.6, sub: 0.3 };               // loupe half-width (m)
   const PX = D.chip_px / (2 * D.chip_half);           // chip px per metre
   const store = JSON.parse(localStorage.getItem(KEY) || '{"labels":{},"reviewer":""}');
   const save = () => localStorage.setItem(KEY, JSON.stringify(store));
   let mode = "cell", idx = 0, pt = 0, layer = "rgb";
 
   const items = () => {
-    const isCell = mode.startsWith("cell"), qa = mode.endsWith("-qa");
-    const arr = isCell ? D.cells : D.pixels;
+    const qa = mode.endsWith("-qa");
+    const arr = { cell: D.cells, pixel: D.pixels, sub: D.subs || [] }[taskOf()];
     return qa ? arr.filter(r => r.qa) : arr;
   };
-  const idOf = r => r.cell_id || r.pixel_id;
+  const idOf = r => r.cell_id || r.pixel_id || r.sub_id;
   const passOf = () => mode.endsWith("-qa") ? "qa" : "main";
-  const taskOf = () => mode.startsWith("cell") ? "cell" : "pixel";
+  const taskOf = () => mode.split("-")[0];
+  const isPts = () => taskOf() !== "pixel";
+  const PTS_ = () => PTSET[taskOf()] || [];
   const bucket = () => { const p = passOf(), t = taskOf(); store.labels[p] ??= {}; store.labels[p][t] ??= {}; return store.labels[p][t]; };
   const rec = r => bucket()[idOf(r)] ??= { points:{}, label:null, note:"", saved_at:null };
   const status = r => {
     const b = bucket()[idOf(r)]; if (!b) return "todo";
     if (taskOf() === "pixel") return b.label ? "done" : "todo";
-    const n = Object.keys(b.points).length; return n >= PTS.length ? "done" : n ? "part" : "todo";
+    const n = Object.keys(b.points).length; return n >= PTS_().length ? "done" : n ? "part" : "todo";
   };
-  const labelSet = () => taskOf() === "cell" ? D.cell_labels : D.pixel_labels;
+  const labelSet = () => ({ cell: D.cell_labels, pixel: D.pixel_labels, sub: D.sub_labels })[taskOf()];
 
   function renderTabs() { document.querySelectorAll("#tabs button").forEach(b => b.classList.toggle("on", b.dataset.m === mode)); }
   function renderList() {
@@ -116,9 +122,9 @@
     for (const [k, v] of Object.entries(labelSet())) K.insertAdjacentHTML("beforeend", `<kbd>${k}</kbd><span><span class="sw" style="background:${COL[v]}"></span>${NAMES[v]}</span>`);
   }
   function firstOpen() {
-    const r = items()[idx]; if (!r || taskOf() !== "cell") return 0;
+    const r = items()[idx]; if (!r || !isPts()) return 0;
     const b = bucket()[idOf(r)]; if (!b) return 0;
-    for (let i = 0; i < PTS.length; i++) if (!(i in b.points)) return i; return PTS.length - 1;
+    const P = PTS_(); for (let i = 0; i < P.length; i++) if (!(i in b.points)) return i; return P.length - 1;
   }
   const toPx = (dx, dy) => [(D.chip_half + dx) * PX, (D.chip_half - dy) * PX];
 
@@ -129,19 +135,23 @@
     const b = bucket()[idOf(r)] || { points:{} };
     let s = "";
     const line = (x0, y0, x1, y1, c, w, op = 1) => `<line x1="${x0}" y1="${y0}" x2="${x1}" y2="${y1}" stroke="${c}" stroke-width="${w}" opacity="${op}"/>`;
-    if (taskOf() === "cell") {
-      const [a0] = toPx(-1.5, 0), [a1] = toPx(1.5, 0);
-      s += `<rect x="${a0}" y="${a0}" width="${a1 - a0}" height="${a1 - a0}" fill="none" stroke="#fff" stroke-width="2" opacity=".85"/>`;
-      for (const g of [-0.5, 0.5]) { const [gx] = toPx(g, 0); s += line(gx, a0, gx, a1, "#fff", 1, .35) + line(a0, gx, a1, gx, "#fff", 1, .35); }
-      PTS.forEach(([dx, dy], i) => {
+    if (isPts()) {
+      const t = taskOf(), [a0] = toPx(-BOX[t], 0), [a1] = toPx(BOX[t], 0);
+      s += `<rect x="${a0}" y="${a0}" width="${a1 - a0}" height="${a1 - a0}" fill="none" stroke="${t === "sub" ? "#f0f" : "#fff"}" stroke-width="2" opacity=".85"/>`;
+      if (t === "cell") for (const g of [-0.5, 0.5]) { const [gx] = toPx(g, 0); s += line(gx, a0, gx, a1, "#fff", 1, .35) + line(a0, gx, a1, gx, "#fff", 1, .35); }
+      else { const [c0] = toPx(-1.5, 0), [c1] = toPx(1.5, 0);
+        s += `<rect x="${c0}" y="${c0}" width="${c1 - c0}" height="${c1 - c0}" fill="none" stroke="#fff" stroke-width="1" stroke-dasharray="6 6" opacity=".5"/>`; }
+      const rr = t === "sub" ? 0.6 : 1;                  // smaller markers on the denser 1 m grid
+      PTS_().forEach(([dx, dy], i) => {
         const [x, y] = toPx(dx, dy); const lab = b.points[i];
         if (i === pt) {
-          s += `<circle cx="${x}" cy="${y}" r="11" fill="none" stroke="#ff0" stroke-width="2.5"/>`;
-          s += line(x - 22, y, x - 13, y, "#ff0", 2) + line(x + 13, y, x + 22, y, "#ff0", 2) + line(x, y - 22, x, y - 13, "#ff0", 2) + line(x, y + 13, x, y + 22, "#ff0", 2);
+          s += `<circle cx="${x}" cy="${y}" r="${11 * rr}" fill="none" stroke="#ff0" stroke-width="2.5"/>`;
+          const u = 13 * rr, w = 22 * rr;
+          s += line(x - w, y, x - u, y, "#ff0", 2) + line(x + u, y, x + w, y, "#ff0", 2) + line(x, y - w, x, y - u, "#ff0", 2) + line(x, y + u, x, y + w, "#ff0", 2);
         } else if (lab) {
-          s += `<circle cx="${x}" cy="${y}" r="7" fill="none" stroke="${COL[lab]}" stroke-width="3"/><circle cx="${x}" cy="${y}" r="9.5" fill="none" stroke="#fff" stroke-width="1" opacity=".8"/>`;
+          s += `<circle cx="${x}" cy="${y}" r="${7 * rr}" fill="none" stroke="${COL[lab]}" stroke-width="3"/><circle cx="${x}" cy="${y}" r="${9.5 * rr}" fill="none" stroke="#fff" stroke-width="1" opacity=".8"/>`;
         } else {
-          s += `<circle cx="${x}" cy="${y}" r="7" fill="none" stroke="#fff" stroke-width="1.5" opacity=".9"/>`;
+          s += `<circle cx="${x}" cy="${y}" r="${7 * rr}" fill="none" stroke="#fff" stroke-width="1.5" opacity=".9"/>`;
         }
       });
     } else {
@@ -155,10 +165,11 @@
     if (img.complete) renderLoupe();
   }
   function renderLoupe() {
-    const card = document.getElementById("loupecard"); card.style.display = taskOf() === "cell" ? "" : "none";
-    if (taskOf() !== "cell") return;
+    const card = document.getElementById("loupecard"); card.style.display = isPts() ? "" : "none";
+    if (!isPts()) return;
+    document.getElementById("loupehead").textContent = `Loupe (${(2 * LOUPE[taskOf()]).toFixed(1)} m around the point)`;
     const img = document.getElementById("img"), c = document.getElementById("loupe").getContext("2d");
-    const [x, y] = toPx(...PTS[pt]); const h = 0.6 * PX;
+    const [x, y] = toPx(...PTS_()[pt]); const h = LOUPE[taskOf()] * PX;
     c.imageSmoothingEnabled = false; c.fillStyle = "#222"; c.fillRect(0, 0, 240, 240);
     try { c.drawImage(img, x - h, y - h, 2 * h, 2 * h, 0, 0, 240, 240); } catch (e) {}
     c.strokeStyle = "#ff0"; c.lineWidth = 2;
@@ -173,12 +184,16 @@
                   ["x, y (EPSG:32613)", `<a href="#" id="copyxy">${r.x}, ${r.y}</a>`]];
     if (r.site_number != null) rows.push(["field plot", `${r.site_number}: GV ${f(r.field_gv,0)} · NPV ${f(r.field_npv,0)} · soil ${f(r.field_soil,0)} · rock ${f(r.field_rock,0)} · dryland ${f(r.field_dryland_shrub,0)} %`]);
     if (taskOf() === "cell") rows.push(["drone prescreen", `green ${f(r.green3)} · shadow ${f(r.shadow3)} · shrub cover (CHM) ${f(r.shrub3)} · AOP NDVI ${f(r.ndvi3)}`]);
+    else if (taskOf() === "sub") {
+      rows.push(["prescreen", `AOP NDVI ${f(r.ndvi)} · CAI ${f(r.cai,3)} · drone green ${f(r.green1)} · shadow ${f(r.shadow1)}`]);
+      if (r.point_id != null) rows.push(["library candidate", `${r.subclass} ${r.domain}_${r.point_id}`]);
+    }
     else rows.push(["prescreen", `AOP NDVI ${f(r.ndvi)} · vis refl ${f(r.vis,3)} · drone green ${f(r.green1)} · height above ground ${f(r.rel1)} m`]);
     T.innerHTML = rows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("");
     document.getElementById("copyxy").onclick = e => { e.preventDefault(); navigator.clipboard?.writeText(`${r.x}, ${r.y}`); };
     const b = bucket()[idOf(r)];
     const C = document.getElementById("counts"); C.innerHTML = "";
-    if (taskOf() === "cell" && b) {
+    if (isPts() && b) {
       const n = {}; Object.values(b.points).forEach(l => n[l] = (n[l] || 0) + 1);
       C.innerHTML = Object.entries(n).map(([k, v]) => `<span><span class="sw" style="background:${COL[k]}"></span>${k} ${v}</span>`).join("");
     }
@@ -188,11 +203,12 @@
   function renderProgress() {
     const it = items(); const d = it.filter(r => status(r) === "done").length;
     document.getElementById("progress").textContent = `${d} / ${it.length} done (${mode})`;
-    document.getElementById("viewhint").textContent = taskOf() === "cell"
-      ? `Point ${pt + 1} / ${PTS.length}. White box = 3×3 m cell (faint lines = AOP 1 m pixels). Label what is under the point centre.`
-      : "Magenta box = the 1 m AOP pixel; dashed = 3×3 m. Label the material filling the magenta box.";
-    document.getElementById("help").innerHTML = (taskOf() === "cell"
-      ? "<b>Keys:</b> label 1–7 (advances) · ← → move point · Backspace undo · j / k next / previous cell · n next unfinished · c toggle RGB / CHM (0–1.5 m)."
+    document.getElementById("viewhint").textContent = {
+      cell: `Point ${pt + 1} / ${PTS_().length}. White box = 3×3 m cell (faint lines = AOP 1 m pixels). Label what is under the point centre.`,
+      sub: `Point ${pt + 1} / ${PTS_().length}. Magenta box = the 1 m AOP pixel; dashed = 3×3 m. Label what is under the point centre (top material, as the sensor sees it).`,
+      pixel: "Magenta box = the 1 m AOP pixel; dashed = 3×3 m. Label the material filling the magenta box." }[taskOf()];
+    document.getElementById("help").innerHTML = (isPts()
+      ? `<b>Keys:</b> label 1–${Object.keys(labelSet()).length} (advances) · ← → move point · Backspace undo · j / k next / previous · n next unfinished · c toggle RGB / CHM (0–1.5 m).`
       : "<b>Keys:</b> label 0–8 (advances) · j / k next / previous · n next unlabelled · c toggle RGB / CHM.")
       + " Labels save in this browser; Export CSV when done (or at breaks). QA tabs repeat 10% of items blind.";
   }
@@ -206,11 +222,11 @@
   function setLabel(lab) {
     const r = items()[idx]; if (!r) return; const b = rec(r);
     b.saved_at = new Date().toISOString(); b.reviewer = store.reviewer;
-    if (taskOf() === "cell") {
-      b.points[pt] = lab;
-      const open = PTS.findIndex((_, i) => !(i in b.points));
+    if (isPts()) {
+      const P = PTS_(); b.points[pt] = lab;
+      const open = P.findIndex((_, i) => !(i in b.points));
       if (open < 0) { save(); idx = nextOpen(idx); pt = firstOpen(); }
-      else pt = PTS.findIndex((_, i) => i > pt && !(i in b.points)) >= 0 ? PTS.findIndex((_, i) => i > pt && !(i in b.points)) : open;
+      else pt = P.findIndex((_, i) => i > pt && !(i in b.points)) >= 0 ? P.findIndex((_, i) => i > pt && !(i in b.points)) : open;
     } else { b.label = lab; save(); idx = nextOpen(idx); }
     save(); render();
   }
@@ -221,10 +237,10 @@
     if (L[e.key]) { setLabel(L[e.key]); e.preventDefault(); return; }
     const it = items();
     switch (e.key) {
-      case "ArrowRight": pt = Math.min(PTS.length - 1, pt + 1); break;
+      case "ArrowRight": pt = Math.min(PTS_().length - 1, pt + 1); break;
       case "ArrowLeft": pt = Math.max(0, pt - 1); break;
       case "Backspace": { const r = it[idx]; const b = r && bucket()[idOf(r)];
-        if (taskOf() === "cell" && b) { pt = Math.max(0, pt - (pt in b.points ? 0 : 1)); delete b.points[pt]; }
+        if (isPts() && b) { pt = Math.max(0, pt - (pt in b.points ? 0 : 1)); delete b.points[pt]; }
         else if (b) b.label = null; save(); break; }
       case "j": idx = Math.min(it.length - 1, idx + 1); pt = firstOpen(); break;
       case "k": idx = Math.max(0, idx - 1); pt = firstOpen(); break;
@@ -245,7 +261,7 @@
   document.getElementById("export").onclick = () => {
     const rows = [["task", "pass", "item_id", "point", "label", "note", "reviewer", "saved_at"]];
     for (const [p, tasks] of Object.entries(store.labels)) for (const [t, recs] of Object.entries(tasks)) for (const [id, b] of Object.entries(recs)) {
-      if (t === "cell") for (const [i, l] of Object.entries(b.points)) rows.push([t, p, id, i, l, b.note, b.reviewer || store.reviewer, b.saved_at]);
+      if (t !== "pixel") for (const [i, l] of Object.entries(b.points)) rows.push([t, p, id, i, l, b.note, b.reviewer || store.reviewer, b.saved_at]);
       else if (b.label) rows.push([t, p, id, -1, b.label, b.note, b.reviewer || store.reviewer, b.saved_at]);
     }
     const blob = new Blob([rows.map(r => r.map(csvq).join(",")).join("\n") + "\n"], { type:"text/csv" });
@@ -267,8 +283,8 @@
         const p = r[c.pass], t = r[c.task], id = r[c.item_id];
         store.labels[p] ??= {}; store.labels[p][t] ??= {};
         const b = store.labels[p][t][id] ??= { points:{}, label:null, note:"", saved_at:null };
-        if (b.saved_at && b.saved_at > r[c.saved_at] && (t !== "cell" || r[c.point] in b.points)) continue;
-        if (t === "cell") b.points[r[c.point]] = r[c.label]; else b.label = r[c.label];
+        if (b.saved_at && b.saved_at > r[c.saved_at] && (t === "pixel" || r[c.point] in b.points)) continue;
+        if (t !== "pixel") b.points[r[c.point]] = r[c.label]; else b.label = r[c.label];
         b.note = r[c.note] || b.note; b.reviewer = r[c.reviewer]; b.saved_at = r[c.saved_at] > (b.saved_at || "") ? r[c.saved_at] : b.saved_at;
       }
     }

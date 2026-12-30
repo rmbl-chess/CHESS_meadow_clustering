@@ -48,6 +48,41 @@ alongside the `pca` / `indices` / `uncertainty` / `qa` products
 | 5. Unmix | add an `unmix` product to `generate_aop_products.py` (cube read per tile) | Hub | `fractions_v1`, `unmix_rmse` |
 | 6. Validate | (a) unmix the 25 proximal plot spectra vs their field cover (no geolocation or atmosphere error); (b) unmix AOP at the same sites; (c) 2025 meadow plot cover (`Non-vegetated dirt` / `rock` / `NPV`), 2018 Bare / Litter, year-effect bare points; synthetic mixtures | local | validation report |
 
+## Status and to-do (updated 2026-12-29)
+
+This list is the current one; the "Next" notes in the dated sections below are history.
+
+**Done**
+- Stages 1–3, 3b in-situ ingest, 3c ground → AOP bridge, 4a automated pruning, 4b cluster review (2026-12-15 → 18).
+- 4c bundle pruning: `endmember_library_2025.csv`, 261 rows (2026-12-19).
+- Drone labelling Task A (cells) and Task B (360 substrate pixels); AOP spectra at labelled pixels and cells (`extract_drone_pixels.py`, Hub) (2026-12-18 → 22).
+- 4d linked 2018 library: all candidates linked, co-registration checked (no shift needed), uniform radiometric gain found and applied; `endmember_library_2018.csv`, 109 rows (2026-12-19 → 21).
+- 4e cross-year variants `none` / `class` / `total` (2026-12-22).
+- Dryland-shrub stratum-only row in both years (2025 crown median; 2018 gain-corrected, Hub `dryland-extract`) (2026-12-22).
+- Drone pixel and cell test: NPV bias sits in dark, rough and vegetation-mixed substrate (2026-12-22).
+- User decision: soil and NPV stay separate in the plot-scale product (2026-12-22).
+- 4f substrate sub-bundles + leave-one-site-out CV: the library alone trades plot-cell bias for pure-NPV accuracy, on thin evidence (2026-12-22).
+- Pick template `data/small_reference/endmember_picks_template.gpkg` (`make_endmember_pick_template.py`) (2026-12-27).
+- Pick round 1, heads-up on the 2025 mosaics (user, 2026-12-27/28): 44 mineral picks, all confidence 3 but one: rock_outcrop 17, gravel_talus 14, soil_light 7, soil_dark 5, soil_mid 1 (ALMO 16, CRBU 23, UPTA 5). No NPV yet; `site` not filled.
+- NPV bundle review round 1 (user, 2026-12-29): 36 keep, 33 drop of 69; applied, 2025 library rebuilt (259 rows; NPV 67, of which 40 are new and pending). See "Bundle member review".
+- Drone Task C sampled and built: 359 substrate pixels for 4×4 point-intercept fractions (2026-12-29). See "Drone labelling".
+
+**To do**
+1. **Pick round 2 (user):** litter, wood and standing_dead with the drone imagery, plus more soil_dark and soil_mid. Targets per label: ≥ 30 picks from ≥ 8 sites in ≥ 2 domains, ≤ 5 per site; contrasting dark-soil / NPV pairs near each other where possible; spread wood away from SpringCreek, AlmontSouth and TrailCreek.
+2. **Bundle member review (user):** NPV round 2 (the 40 new members; tag a drop reason, keys 1–7), then soil (`--classes soil`). Also fill `reason` for the round-1 drops in `bundle_review_2025.csv`, `noise` ones especially. Export → `apply` → rebuild the library (4c), then the 2018 link/pool steps and the 4f libraries that derive from it. See "Bundle member review".
+2b. **Candidate rule fixes (Claude, after the noise cases are tagged):** in `prune_endmember_candidates.py`, for rule-sourced NPV require `cr_angle` ≤ ~7.5° and, for litter and wood, an NPV (not lichen) CR match; crowns exempt. In 4c, `--out-max` 0.02 → ~0.005–0.01. A noise / terrain-artifact filter for canopy pools once tagged cases exist. Seed 4c selection with reviewed keeps (9 of 36 fell out on the rebuild).
+2c. **Drone Task C (user):** label the 359 substrate pixels (tab C, 16 points each). Gives pure litter / soil members independent of the rules, a direct test of the soil–NPV overlap (step 4), and known-fraction mixtures for stage 5.
+3. **Pick extraction (Claude, then Hub):** extend the extract to read the picks GeoPackage (snap to pixel centre; expand `extent_m` to its neighbours; gain-correct 2018 picks); assign a site group by spatial clustering where `site` is blank. Round 1 can run ahead of round 2.
+4. **Rerun the 4f CV** with picks + drone labels: is the soil–NPV overlap an artifact of the candidate pools and labels so far, or real spectral overlap? Early run once dark substrate and NPV are each about two-thirds of the way to 30.
+5. **If the overlap is real, the algorithm lever:** SWIR-2 (2050–2200 nm) weighting; MESMA one-endmember-per-class; sub-bundles only in open meadow and talus strata.
+6. **Stage 5:** the `unmix` product; runs per pooling mode on CRBU plots, drone cells and 2018 plots. Judge pooling on 2018→2025 stability on stable ground, not 2025 accuracy. 2018 imagery is divided by `endmember_gain_CRBU_2018.csv` first.
+7. **Stage 6 validation.**
+
+**Later**
+- Dryland shrub: canopy-pure endmember from the Task A digitized cover (regress to 100%); direct cover / presence model to replace the class-based stratum.
+- Decisions: soil and rock reported separately or as "mineral substrate"; sum-to-one; lichen on rock; geology stratifier (see "Open decisions").
+- Drop the NEON fill bands at the next classifier PCA refit. Classifier re-inference is on hold.
+
 ## Stage 1 rules (r1 → r4, 2026-12-15/17)
 
 - **Inputs:** the staged `indices_v1` / `qa_v1` tiles (or windows of the
@@ -353,7 +388,7 @@ Outputs:
 - `endmember_library_metrics_2025.parquet` (every sampled candidate)
 - `endmember_library_2025_pools.csv` (per pool: k, coverage, and the share of other classes the bundle models)
 
-## Dryland-shrub endmember (2026-12-18, test; not yet in the library)
+## Dryland-shrub endmember (2026-12-18; in both years' libraries as a stratum-only row since 2026-12-22)
 
 **Product definition (user decision):** the GV fraction is **live leaf** fraction. Some shortfall against field live cover, which counts the whole canopy outline including stems, is expected and acceptable in shrub stands.
 
@@ -396,6 +431,46 @@ Outputs:
    - **A direct dryland-shrub cover or presence model from AOP spectra:** this replaces the class-based stratum.
    - **A held-out half of the sites:** pixel-level validation.
 3. **Canopy-to-leaf:** whatever conversion is left after the endmember is canopy-pure is a documented choice, not a fitted value.
+
+## Bundle member review (2026-12-28)
+
+Manual gut check of the selected bundle members (`endmember_library_<Y>.csv`), one at a time. A member models every pixel it fits, so one contaminated member spreads its error map-wide, and the 4c metrics (coverage, out-CoB, 3×3 purity) don't catch shaded rock called wood or litter over dark soil.
+
+`code/python/build_bundle_review.py`:
+- **`build`** (`--classes npv` by default) writes `data/derived/endmembers/bundle_review/index.html`. Per member:
+  - chips: AOP true colour (41 m context, 11 m zoom), a CAI zoom (brown soil-like, teal NPV-like), and drone RGB + CHM (5 m at 1 cm) for the 11 NPV members inside a drone footprint
+  - spectrum vs its pool's p10–p90, the nearest other-class candidate and the in-situ match (both scaled to the member)
+  - NDVI, CAI, NDLI, a green proxy (0 = in-situ litter, 1 = herb), 3×3 purity, terrain
+  - the other members of its bundle as thumbnails
+- **Queue order:** the wrong-class share a member absorbs when the drone-labelled pixels and cells are unmixed (bundle NNLS). For NPV the top 35 of 69 carry 93% of it; 18 absorb none. The ranking only orders the queue; decisions come from the imagery and spectrum, so curation isn't tuned to the test it's judged on.
+- **`apply`** merges exported CSVs (newest per member) into committed `data/small_reference/bundle_review_<Y>.csv`. `load_pool` reads it in every script that loads pools: `drop` removes the candidate, a relabel to a known subclass moves it (`--no-bundle-review` in `build_endmember_library.py` ignores it). Rebuilding the library brings in replacements, which show up as pending on the next `build`.
+- 28 of the 69 NPV members have a green proxy above 0.10, the litter purity cut. Wood and wood_crown were never purity-filtered.
+- **Drop reasons** (added 2026-12-29): mixture soil, mixture green, noise (note the nm range), shade, wrong class, built, other; keys 1–7 drop with that reason. Exported as a `reason` column.
+
+**Round 1 (NPV, 2026-12-29): 36 keep, 33 drop.**
+
+| Group | Kept | Note |
+|---|---|---|
+| wood_crown (mapped crowns) | 11/13 | |
+| wood (rule) | 10/18 | drops not explained by any field |
+| litter / litter_alpine | 6/16, 5/12 | 13 of 20 meadow-landcover litter dropped |
+| lichen_rock | 4/10 | one keep relabelled to litter |
+| UPTA / CRBU / ALMO | 4/19, 20/27, 12/23 | |
+| first 35 by priority / rest | 18/35, 18/34 | queue order doesn't predict drops |
+
+- **What separates them** (medians keep vs drop): `cr_angle` 5.7° vs 9.3° (p < 1e-5); CAI 0.044 vs 0.031; bundle soil confusion 0.003 vs 0.010; CR match in the lichen family 5 kept vs 16 dropped. Drops have lower EAR/MASA: they sit at the centre of their pools.
+- **Reading:** the rules are loose (CAI ≥ 0.010; the CR test checks family only, and lichen is allowed for litter and wood; `cr_angle` is unused), and greedy coverage picks central, i.e. mixed, spectra from a contaminated pool.
+- **Rules tested on these 69** (in-sample; leave-one-out accuracy of the `cr_angle` cut alone 0.77 vs 0.52 baseline):
+
+| Rule | Keeps kept | Drops kept | Litter / alpine litter / wood pool surviving |
+|---|---|---|---|
+| `cr_angle` ≤ 7.5° | 33/36 | 11/33 | 59% / 44% / 87% |
+| + NPV (not lichen) CR match | 30/36 | 8/33 | 50% / 32% / 83% |
+| + CAI ≥ 0.035, crowns exempt | 29/36 | 8/33 | 31% / 9% / 46% |
+
+  A higher CAI floor costs 90% of alpine litter; not recommended.
+- **Noise (user observation):** high-frequency structure in some canopy spectra, possibly from the terrain step of the atmospheric correction. Not reproduced yet: band-to-band roughness (Savitzky–Golay residual) doesn't separate canopy keeps from drops and tracks CHM (ρ 0.72); residual O₂ / H₂O / CO₂ feature depths don't either. Needs tagged examples.
+- **Rebuild after apply:** NPV 69 → 67 members, 40 new; 9 of the 36 keeps were not re-picked (still in their pools).
 
 ## Stage 4d: linked 2018 library (2026-12-19; results 2026-12-21)
 
@@ -488,7 +563,7 @@ Outputs:
 | herb / herb_alpine / litter_alpine / wood | 0.46 / 0.23 / 0.44 / 0.22 | 0.28 / 0.14 / 0.25 / 0.13 | no (phenology, turnover) |
 
 - **Residual 2018/2025 ratios after the gain:** about 1.00 in every region for soil and rock, and 0.96–0.99 for lichen and litter. Vegetation is still brighter in 2018 in the visible (1.10–1.16) and SWIR-2 (1.08–1.15), herb is lower in NIR (0.92), and conifer is uniformly brighter (log ratio +0.15). That is canopy condition and BRDF, which per-year GV bundles keep.
-- **Next:** build shared bundles for the poolable classes (union of both years' picks, re-pruned); decide whether conifer, soil_alpine and snow (0.06–0.09) share or stay per-year; run the 2018 `dryland` step on the Hub (it now applies the gain).
+- **Done (2026-12-22):** shared bundles for the poolable classes (stage 4e); soil_alpine pooled, conifer and snow per-year; 2018 `dryland` row added.
 
 ## Stage 4e: cross-year library variants (2026-12-22)
 
@@ -502,11 +577,11 @@ Outputs:
 
 - **Shared bundle:** the union of both years' picks for the subclass, re-pruned with the 4c rules on both years' pools combined. Each year's pool is subsampled to the same size so neither year dominates (`--no-balance` to skip). 2018 spectra carry the 4d gain, so both years sit on the 2025 scale; **2018 imagery must be divided by `endmember_gain_CRBU_2018.csv` before unmixing with any 2018 variant.**
 - **`--pooled`** changes the class-mode set for other experiments.
-- **Stratum-only rows** (dryland_shrub) stay per-year in every mode. 2018 has none until the Hub `dryland` step runs.
-- **Sizes:** `none` 96 (2025) / 108 (2018); `class` 98 / 109 with 60 shared; `total` 102 / 101.
+- **Stratum-only rows** (dryland_shrub) stay per-year in every mode.
+- **Sizes (with the 2018 dryland row):** `none` 96 (2025) / 109 (2018); `class` 99 / 111 with 61 shared; `total` 107 / 107.
 - **Coverage of each year's own pool** barely moves. In `class` mode only deciduous_tree (2018 0.99 → 0.94), water (0.99 → 0.95) and soil_bare (0.92 → 0.90) drop. `total` mode also costs snow (2018 0.96 → 0.93), herb_alpine (0.97 → 0.94) and wood (2025 0.94 → 0.91). The shortfalls come from the 4c stopping rule (stop at 95% of the *combined* pool); a per-year minimum would be stricter.
 - **Caveat on `total`:** a union of picks keeps year-specific members (herb 5 = 3 from 2018 + 2 from 2025), so coverage stays high by construction. Whether one year's bundle serves the other is the 4d pooling test. The question `total` answers in unmixing is whether the larger merged bundles add cross-class confusion, and that shows up in fractions, not coverage.
-- **Next:** stage 5 unmixing runs per mode on the CRBU plots and drone cells (2025), plus 2018 plots; compare the soil/NPV split and the 2018→2025 change on stable ground.
+- **Next:** stage 5 runs per mode (see "Status and to-do").
 - **2018 dryland row (2026-12-22, Hub `dryland-extract`):** 4 re-read 2025 CRBU crowns + 3 own 2018 crowns, gain-corrected. 6.5° from the 2025 CRBU crown median; NDVI 0.48 vs 0.59, consistent with 2018's low sagebrush-zone LAI. Carried into all three variants as a per-year stratum-only row.
 
 ## Stage 4f: substrate sub-bundles (2026-12-22)
@@ -543,7 +618,7 @@ AOP 2025 spectra at the drone-labelled pixels and 3 × 3 cells (`extract_drone_p
 - **No single endmember is to blame.** The leak runs through wood and wood_crown (0.20–0.37 of those pixels). Removing wood, and also lichen_rock, moves the cell bias by ≤ 0.01: litter takes their place.
 - **Cells keep the plot-scale bias:** 60 plot cells, NPV +0.13 (r 0.42), soil −0.16 (r 0.67), GV +0.02 (r 0.81) against drone sunlit fractions. With pure soils mostly right, the error sits in dark, rough and vegetation-mixed substrate, matching the meadow-plot finding (soil among plants is missed).
 - **Library variants on 2025 CRBU cells (n = 30)** barely differ (soil bias −0.16 to −0.19). `total` lowers the NPV bias (+0.09 vs +0.14) but its NPV r drops to about 0. Pooling should be judged on 2018→2025 stability, not 2025 accuracy.
-- **Next for the soil/NPV problem:** dark and rough substrate needs endmembers (the Task B substrate sub-bundles; the in-situ dark organic soils T0016/T0087/T0089 have no image analogue), or a soil/NPV merge for the plot-scale product.
+- **Followed up:** the substrate sub-bundles are stage 4f; a soil/NPV merge for the plot-scale product was ruled out (user decision 2026-12-22). The in-situ dark organic soils T0016/T0087/T0089 have no image analogue.
 
 
 ## NPV / soil bias and soil diversity (2026-12-18, exploratory)
@@ -605,13 +680,17 @@ AOP 2025 spectra at the drone-labelled pixels and 3 × 3 cells (`extract_drone_p
 
 **`apply`:** writes per-cell point fractions (including shadow-free fractions, with field cover for plot cells) and per-pixel labels.
 
-**Next:**
-- extract AOP spectra for the labelled pixels and cells (the 3 × 3 mean for cells)
-- substrate sub-bundles from the Task B labels
-- re-run the NPV/soil and dryland-shrub tests against the drone fractions
-- decide whether to report soil and rock separately or merged as "mineral substrate"
+**Status (2026-12-28):**
+- done: AOP spectra for the labelled pixels and cells; substrate sub-bundles (stage 4f); the NPV/soil test against drone fractions
+- open: the dryland-shrub test against drone cover; soil and rock reported separately or merged as "mineral substrate"
 
 Human time: about 60–75 min for Task A (3,000 points), 30–40 min for Task B, and about 20 min for QA.
+
+**Task C: substrate fractions (2026-12-29).** Task B's one-label-per-pixel design gave 213 "mixed" and only 6 litter pixels, and the rule candidates barely reach the footprints (litter 12, litter_alpine 0, lichen_rock 11). So `sample-sub` draws 1 m AOP pixels from the footprints independently of the rules, for 4×4 point intercept (0.25 m spacing; labels gv / litter / wood / soil / rock / lichen / shadow / other):
+- **Pool:** 405,708 pixels with AOP NDVI < 0.45, drone green < 0.35, height above ground < 0.3 m, shadow < 0.3.
+- **Strata:** AOP CAI (< −0.005, −0.005–0.01, 0.01–0.03, ≥ 0.03) × drone green (< 0.1, 0.1–0.35), 12 per domain × stratum, ≤ 4 per site per stratum, ≥ 3 m apart: 288 pixels from all 18 sites.
+- **Plus** the rule-sourced litter / lichen_rock candidates inside the footprints and up to 2 soil candidates per site × subclass: 71.
+- `apply` writes `drone_substrate_<Y>.csv` (point fractions, sunlit fractions). AOP spectra at these pixels still need extracting (local icechunk reads work; ~360 pixels).
 
 ## In-situ spectra (2025)
 

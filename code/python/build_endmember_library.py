@@ -55,6 +55,26 @@ DRYLAND_GENERA = ("Artemisia", "Chrysothamnus", "Ericameria", "Purshia")
 DRYLAND_HERBACEOUS = ("frigida", "dracunculus", "campestris")
 
 
+def bundle_review(m: pd.DataFrame, a, dom: str) -> pd.DataFrame:
+    """Apply the manual bundle-member decisions (build_bundle_review.py apply):
+    drop removes the candidate; a relabel to a known subclass moves it."""
+    f = Path(f"data/small_reference/bundle_review_{a.year}.csv")
+    if getattr(a, "no_bundle_review", False) or not f.exists():
+        return m
+    d = pd.read_csv(f)
+    d = d[d.domain == dom]
+    drop = set(d.point_id[d.decision == "drop"])
+    m = m[~m.point_id.isin(drop)].copy()
+    sub_cls = m.groupby("subclass")["class"].first().to_dict()
+    mv = d[(d.decision != "drop") & d.relabel.isin(sub_cls)].set_index("point_id").relabel
+    hit = m.point_id.isin(mv.index)
+    m.loc[hit, "subclass"] = m.point_id[hit].map(mv)
+    m.loc[hit, "class"] = m.subclass[hit].map(sub_cls)
+    if drop or hit.any():
+        logger.info("%s: bundle review dropped %d, relabelled %d candidates", dom, len(drop), int(hit.sum()))
+    return m
+
+
 def load_pool(a, dom: str, wl: np.ndarray) -> tuple[pd.DataFrame, np.ndarray, np.ndarray]:
     m = pd.read_parquet(a.dir / f"endmember_review_{a.year}.parquet",
                         columns=["point_id", "domain", "class", "subclass", "cluster",
@@ -64,6 +84,7 @@ def load_pool(a, dom: str, wl: np.ndarray) -> tuple[pd.DataFrame, np.ndarray, np
     has = rl.notna()
     m.loc[has, "class"] = rl[has].str[0]
     m.loc[has, "subclass"] = rl[has].str[1]
+    m = bundle_review(m, a, dom)
     rng = np.random.default_rng(a.seed)
     parts = []
     for _, g in m.groupby("subclass"):
@@ -223,6 +244,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--coverage", type=float, default=0.95)
     p.add_argument("--min-gain", type=float, default=0.01)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--no-bundle-review", action="store_true",
+                   help="Ignore data/small_reference/bundle_review_<Y>.csv (manual member decisions).")
     p.add_argument("--no-dryland", action="store_true",
                    help="Skip the dryland_shrub crown median (link_endmember_library.py "
                         "dryland adds a linked one for another year).")
