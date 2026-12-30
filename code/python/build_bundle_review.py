@@ -206,9 +206,19 @@ def make_drone_chips(M: pd.DataFrame, out: Path, drone_dir: Path) -> None:
 def build(a: argparse.Namespace) -> int:
     la = argparse.Namespace(**{**vars(a), "n_max": 2000, "seed": 0})
     wl, cols, bc, px, cells, lib, pools, mask = S.load(la)
-    lib = lib.copy()
+    lib = lib[pd.to_numeric(lib.point_id, errors="coerce").notna()].copy()   # image candidates only
     lib["point_id"] = lib.point_id.astype("int64")
     P = priority(lib, px, cells, cols, bc, mask)
+    # stratum-restricted members (canopy snags) aren't in the ground bundles the drone test
+    # unmixes with: review them too, queued last with zero priority
+    full = pd.read_csv(a.dir / f"endmember_library_{a.year}.csv", low_memory=False)
+    st = full[full.get("stratum", pd.Series("", index=full.index)).fillna("").eq("canopy")
+              & full["class"].isin(a.classes)].copy()
+    if len(st):
+        st["point_id"] = st.point_id.astype("int64")
+        lib = pd.concat([lib, st], ignore_index=True)
+        P = pd.concat([P, st[["domain", "point_id"]].assign(take_px=0.0, take_cell=0.0, priority=0.0)],
+                      ignore_index=True)
     meta = pd.read_parquet(a.dir / f"endmember_review_{a.year}.parquet",
                            columns=["domain", "point_id"] + META)
     sel = lib[lib["class"].isin(a.classes)]

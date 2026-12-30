@@ -24,6 +24,22 @@ flagged stratum_only — a forced extra GV endmember inside the dryland-shrub
 stratum only (see "Dryland-shrub endmember" in the plan). The hybrid in-situ
 litter arm (insitu_litter_hybrid_<Y>.csv) is not pruned; stage 5 adds it.
 
+Strata (2026-12-30, from the drone Task C test; see the plan): `stratum` says
+where a row applies; stratum_only = stratum != "" keeps it out of the general
+bundle that consumers build.
+  canopy         wood, wood_crown: snags (CHM >= 2 m). On ground pixels they
+                 modelled rock and mixed substrate as NPV.
+  dryland_shrub  the crown-median row above.
+lichen_rock is class soil (in situ it is lichen-crusted rock: drone pixels 76%
+rock, 18% lichen, 0 litter); --lichen-npv restores class npv.
+Ground wood (opt-in, --ground-wood): wood_ground, selected (same greedy coverage) from drone-verified
+pixels (Task B "wood" labels + Task C pixels with sunlit NPV >= 0.8 and wood >=
+0.5), pooled over domains because they are few, then written into every
+domain's bundle (src_domain = where the pixel is). Eligibility: models <=
+--out-max of the Task C pure mineral pixels. 2025 only (drone spectra). Off by
+default: on Task C (leave-one-site-out) it raised the NPV bias +0.12 -> +0.22;
+the drone wood pixels act as mixture spectra, as the snags did.
+
 Outputs (data/derived/endmembers/):
   endmember_library_<Y>.csv          selected endmembers: domain, class,
                                      subclass, point_id, rank, metrics,
@@ -51,6 +67,8 @@ from prune_endmember_candidates import LIB_RANGE, band_mask, fill_bands  # noqa:
 logger = logging.getLogger("build_endmember_library")
 
 RELABEL = {"shrub": ("gv", "shrub"), "rock": ("soil", "rock")}
+CLASS_OVERRIDE = {"lichen_rock": "soil"}
+STRATUM = {"wood": "canopy", "wood_crown": "canopy"}
 DRYLAND_GENERA = ("Artemisia", "Chrysothamnus", "Ericameria", "Purshia")
 DRYLAND_HERBACEOUS = ("frigida", "dracunculus", "campestris")
 
@@ -84,6 +102,9 @@ def load_pool(a, dom: str, wl: np.ndarray) -> tuple[pd.DataFrame, np.ndarray, np
     has = rl.notna()
     m.loc[has, "class"] = rl[has].str[0]
     m.loc[has, "subclass"] = rl[has].str[1]
+    if not getattr(a, "lichen_npv", False):
+        for sub, c in CLASS_OVERRIDE.items():
+            m.loc[m.subclass == sub, "class"] = c
     m = bundle_review(m, a, dom)
     rng = np.random.default_rng(a.seed)
     parts = []
@@ -152,9 +173,56 @@ def dryland_bundle(a, wl: np.ndarray, cols: list[str]) -> pd.DataFrame:
     logger.info("dryland_shrub: median of %d crown footprints (%s)", len(crowns),
                 g.reindex(crowns.index.get_level_values(0)).value_counts().to_dict())
     row = dict(domain="all", **{"class": "gv"}, subclass="dryland_shrub",
-               point_id=f"crowns_{a.year}_median", rank=1, stratum_only=True,
+               point_id=f"crowns_{a.year}_median", rank=1, stratum="dryland_shrub", stratum_only=True,
                n_crowns=len(crowns))
     return pd.DataFrame([row | dict(zip(cols, med))])
+
+
+def ground_wood_bundle(a, wl: np.ndarray, cols: list[str], domains: list[str]) -> pd.DataFrame:
+    """Drone-verified ground wood, selected once from the pooled pixels, copied to each domain."""
+    d = a.drone_dir
+    fs = [d / f"drone_aop_spectra_{a.year}.parquet", d / f"drone_pixels_{a.year}.csv",
+          d / f"drone_substrate_{a.year}.csv", d / f"drone_substrate_spectra_{a.year}.parquet"]
+    if not a.ground_wood or not all(f.exists() for f in fs):
+        logger.info("wood_ground: skipped (%s)", "no --ground-wood" if not a.ground_wood
+                    else f"no drone spectra for {a.year}")
+        return pd.DataFrame()
+    sp = pd.read_parquet(fs[0])
+    px = pd.read_csv(fs[1])
+    b = sp[sp.kind == "pixel"].merge(px[px.label == "wood"][["pixel_id", "site"]],
+                                     left_on="key", right_on="pixel_id")
+    c = pd.read_csv(fs[2])
+    c = c[c.n_points == 16]
+    sl = 1 - c.drone_shadow - c.drone_other
+    npv, wood = (c.drone_litter + c.drone_wood) / sl, c.drone_wood / sl
+    mineral = c[(c.drone_soil + c.drone_rock + c.drone_lichen) / sl >= 0.8]
+    c = c[(npv >= 0.8) & (wood >= 0.5)]
+    cs = pd.read_parquet(fs[3])
+    pool = pd.concat([b[["key", "domain", "site"] + cols],
+                      cs.merge(c[["sub_id", "site"]], left_on="key", right_on="sub_id")[
+                          ["key", "domain", "site"] + cols]], ignore_index=True)
+    R_all = pool[cols].to_numpy(np.float32)
+    Xo = cs.set_index("key").loc[mineral.sub_id, cols].to_numpy(np.float32)
+    mask = band_mask(wl, LIB_RANGE) & ~fill_bands(R_all) & np.isfinite(R_all).all(0) & np.isfinite(Xo).all(0)
+    R = R_all[:, mask]
+    rm, ok, _ = model(R, R, a)
+    np.fill_diagonal(ok, False)
+    cov = ok & (rm <= a.rmse_max)
+    n = len(R) - 1
+    ear = np.where(np.eye(len(R), dtype=bool), 0, rm).sum(1) / max(n, 1)
+    ro, oko, _ = model(R, Xo[:, mask], a)
+    out = (oko & (ro <= a.rmse_max)).mean(1)
+    picks = select(cov, ear, out <= a.out_max, a)
+    logger.info("wood_ground: pool %d drone pixels (%s; %d sites), %d eligible -> k=%d coverage %.2f",
+                len(pool), pool.domain.value_counts().to_dict(), pool.site.nunique(),
+                int((out <= a.out_max).sum()), len(picks), picks[-1][1] if picks else 0.0)
+    rows = []
+    for r, (i, cum) in enumerate(picks, 1):
+        base = dict(**{"class": "npv"}, subclass="wood_ground", point_id=pool.key[i], rank=r,
+                    stratum="", stratum_only=False, coverage_cum=cum, ear=ear[i], out_cob=out[i],
+                    src_domain=pool.domain[i], site=pool.site[i], n_pool=len(pool))
+        rows += [base | dict(domain=dom) | dict(zip(cols, R_all[i])) for dom in domains]
+    return pd.DataFrame(rows)
 
 
 def run(a: argparse.Namespace) -> int:
@@ -193,7 +261,8 @@ def run(a: argparse.Namespace) -> int:
             for r, (i, cum) in enumerate(picks, 1):
                 mt.iloc[i, mt.columns.get_loc("selected_rank")] = r
                 lib.append(mt.iloc[i].to_dict() | dict(rank=r, coverage_cum=cum,
-                                                        stratum_only=False)
+                                                        stratum=STRATUM.get(sub, ""),
+                                                        stratum_only=sub in STRATUM)
                            | dict(zip(cols, R_all[idx[i]])))
             metrics.append(mt)
             sel = [i for i, _ in picks]
@@ -211,9 +280,10 @@ def run(a: argparse.Namespace) -> int:
                         {k[7:]: round(v, 2) for k, v in p.items()
                          if k.startswith("models_") and v and v > 0.01})
     L = pd.DataFrame(lib)
+    L = pd.concat([L, ground_wood_bundle(a, wl, cols, a.domains)], ignore_index=True)
     if not a.no_dryland and a.shrub_records.exists() and a.site_spectra.exists():
         L = pd.concat([L, dryland_bundle(a, wl, cols)], ignore_index=True)
-    lead = ["domain", "class", "subclass", "point_id", "rank", "stratum_only", "coverage_cum",
+    lead = ["domain", "class", "subclass", "point_id", "rank", "stratum", "stratum_only", "coverage_cum",
             "ear", "masa", "in_cob", "in_cob_share", "out_cob", "cluster", "dem"]
     rest = [c for c in L.columns if c not in lead and not c.startswith("rfl1_band_")]
     L = L[[c for c in lead if c in L] + rest + cols]
@@ -249,6 +319,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-dryland", action="store_true",
                    help="Skip the dryland_shrub crown median (link_endmember_library.py "
                         "dryland adds a linked one for another year).")
+    p.add_argument("--lichen-npv", action="store_true", help="Keep lichen_rock in class npv (pre 2026-12-30).")
+    p.add_argument("--ground-wood", action="store_true",
+                   help="Add the drone-verified wood_ground bundle (off: it raised the Task C NPV bias).")
+    p.add_argument("--drone-dir", type=Path, default=Path("data/derived/drone_review"))
     p.add_argument("--shrub-records", type=Path, default=Path("data/derived/shrub_records.csv"))
     p.add_argument("--site-spectra", type=Path,
                    default=Path("data/raw/ESS-DIVE-Spectra/site_extraction_spectra_2025 (1).csv"))

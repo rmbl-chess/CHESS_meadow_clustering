@@ -506,7 +506,8 @@ def dryland(a) -> int:
     L = L[L.subclass != "dryland_shrub"]
     bc = [f"b{i + 1:03d}" for i in range(nb)]
     row = {"domain": a.domain, "class": "gv", "subclass": "dryland_shrub",
-           "point_id": f"crowns_{a.year}_linked_median", "rank": 1, "stratum_only": True,
+           "point_id": f"crowns_{a.year}_linked_median", "rank": 1, "stratum": "dryland_shrub",
+           "stratum_only": True,
            "n_crowns": len(C), "angle_to_base": round(ang, 3)} | dict(zip(bc, med))
     pd.concat([L, pd.DataFrame([row])], ignore_index=True).to_csv(out, index=False)
     logger.info("Appended to %s; rerun pool_endmember_library.py to carry it into the variants", out)

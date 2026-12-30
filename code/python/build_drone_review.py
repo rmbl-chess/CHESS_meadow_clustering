@@ -707,7 +707,7 @@ def apply(a: argparse.Namespace) -> int:
     for k in CELL_LABELS.values():
         if k not in cnt:
             cnt[k] = 0
-    n = cnt.sum(1)
+    n = cnt.sum(axis=1)
     fr = cnt.div(n, axis=0).add_prefix("drone_")
     fr["n_points"] = n
     sunlit = n - cnt["shadow"] - cnt["other"]
@@ -730,7 +730,7 @@ def apply(a: argparse.Namespace) -> int:
         for k in SUB_LABELS.values():
             if k not in cnt:
                 cnt[k] = 0
-        n = cnt.sum(1)
+        n = cnt.sum(axis=1)
         fr = cnt.div(n, axis=0).add_prefix("drone_")
         fr["n_points"] = n
         sunlit = n - cnt["shadow"] - cnt["other"]

@@ -71,7 +71,8 @@ This list is the current one; the "Next" notes in the dated sections below are h
 1. **Pick round 2 (user):** litter, wood and standing_dead with the drone imagery, plus more soil_dark and soil_mid. Targets per label: ≥ 30 picks from ≥ 8 sites in ≥ 2 domains, ≤ 5 per site; contrasting dark-soil / NPV pairs near each other where possible; spread wood away from SpringCreek, AlmontSouth and TrailCreek.
 2. **Bundle member review (user):** NPV round 2 (the 40 new members; tag a drop reason, keys 1–7), then soil (`--classes soil`). Also fill `reason` for the round-1 drops in `bundle_review_2025.csv`, `noise` ones especially. Export → `apply` → rebuild the library (4c), then the 2018 link/pool steps and the 4f libraries that derive from it. See "Bundle member review".
 2b. **Candidate rule fixes (Claude, after the noise cases are tagged):** in `prune_endmember_candidates.py`, for rule-sourced NPV require `cr_angle` ≤ ~7.5° and, for litter and wood, an NPV (not lichen) CR match; crowns exempt. In 4c, `--out-max` 0.02 → ~0.005–0.01. A noise / terrain-artifact filter for canopy pools once tagged cases exist. Seed 4c selection with reviewed keeps (9 of 36 fell out on the rebuild).
-2c. **Drone Task C (user):** label the 359 substrate pixels (tab C, 16 points each). Gives pure litter / soil members independent of the rules, a direct test of the soil–NPV overlap (step 4), and known-fraction mixtures for stage 5.
+2d. **Done 2026-12-30:** lichen_rock is class soil; snag members (wood, wood_crown) are `stratum = canopy` (stratum_only); drone ground wood tested and left off. 2025, 2018, pooled variants and substrate libraries rebuilt; see "Task C results". Manual bundle review is low leverage on this test; keep soil review short. Still open: apply the 2025 bundle decisions to the linked 2018 pools (no `bundle_review_2018.csv`).
+2c. **Drone Task C (user, labelled 2026-12-30):** label the 359 substrate pixels (tab C, 16 points each). Gives pure litter / soil members independent of the rules, a direct test of the soil–NPV overlap (step 4), and known-fraction mixtures for stage 5.
 3. **Pick extraction (Claude, then Hub):** extend the extract to read the picks GeoPackage (snap to pixel centre; expand `extent_m` to its neighbours; gain-correct 2018 picks); assign a site group by spatial clustering where `site` is blank. Round 1 can run ahead of round 2.
 4. **Rerun the 4f CV** with picks + drone labels: is the soil–NPV overlap an artifact of the candidate pools and labels so far, or real spectral overlap? Early run once dark substrate and NPV are each about two-thirds of the way to 30.
 5. **If the overlap is real, the algorithm lever:** SWIR-2 (2050–2200 nm) weighting; MESMA one-endmember-per-class; sub-bundles only in open meadow and talus strata.
@@ -690,7 +691,40 @@ Human time: about 60–75 min for Task A (3,000 points), 30–40 min for Task B,
 - **Pool:** 405,708 pixels with AOP NDVI < 0.45, drone green < 0.35, height above ground < 0.3 m, shadow < 0.3.
 - **Strata:** AOP CAI (< −0.005, −0.005–0.01, 0.01–0.03, ≥ 0.03) × drone green (< 0.1, 0.1–0.35), 12 per domain × stratum, ≤ 4 per site per stratum, ≥ 3 m apart: 288 pixels from all 18 sites.
 - **Plus** the rule-sourced litter / lichen_rock candidates inside the footprints and up to 2 soil candidates per site × subclass: 71.
-- `apply` writes `drone_substrate_<Y>.csv` (point fractions, sunlit fractions). AOP spectra at these pixels still need extracting (local icechunk reads work; ~360 pixels).
+- `apply` writes `drone_substrate_<Y>.csv` (point fractions, sunlit fractions). Spectra: `extract_drone_pixels.py --subs` → `drone_substrate_spectra_<Y>.parquet` (runs locally, ~6 min).
+
+**Task C results (labels 2026-12-30: 317 of 359 pixels × 16 points; 42 skipped for deep shadow; no QA pass yet).** Truth = sunlit fractions; NPV = litter + wood, mineral = soil + rock + lichen.
+- **Pure materials separate.** 1-NN leave-one-out on the full spectrum: NPV (≥ 0.8, n = 38) 36 correct; soil 52/57; rock 12/18 (rock ↔ soil confusion). NPV ↔ mineral confusions: 4 of 113. The soil–NPV overlap is **not** intrinsic to pure surfaces.
+- **CAI:** pure soil p90 −0.006, pure NPV p10 0.014; pure rock overlaps NPV (median 0.008, p90 0.038). The r4 rule (CAI ≥ 0.010) passes 97% of pure NPV and 13% of pure mineral.
+- **Library candidates inside the footprints:** soil candidates are 88% mineral (good). Litter candidates average 64% NPV, 29% mineral (3 of 12 ≥ 0.8). lichen_rock candidates are 76% rock, 18% lichen, 0 litter.
+- **Pure pixels available:** NPV ≥ 0.8 37 (12 wood-dominated; litter alone ≥ 0.8 only 9), soil 57, rock 13.
+- **Unmixing (domain bundle NNLS, stratified pixels only):**
+
+| Library | NPV bias | NPV RMSE | soil bias | pure rock → NPV | pure NPV → NPV |
+|---|---|---|---|---|---|
+| pre-review | +0.204 | 0.315 | −0.202 | 0.54 | 0.85 |
+| post-review (current) | +0.201 | 0.312 | −0.198 | 0.56 | 0.85 |
+| no snag members (wood, wood_crown) | +0.182 | 0.302 | −0.189 | 0.53 | 0.83 |
+| no snags + lichen_rock as soil class | **+0.077** | 0.283 | −0.085 | 0.31 | 0.71 |
+| … + drone pure pixels as members (leave-one-site-out) | +0.133 | 0.277 | −0.054 | 0.31 | 0.81 |
+
+- **Reading:** the NPV bias is structural, not member contamination. Round-1 bundle review moved it by 0.003. The levers are lichen_rock in the NPV class (it models rock: pure rock 56% NPV) and tall-snag members in ground pixels (wood_crown takes 15–18% of rock and mixed pixels). Without snag members, ground wood is missing (pure NPV → 0.71); drone pure wood / downed wood should fill it. What's left with the fix sits on bare, green-free ground (+0.09 to +0.14 in the g0 strata): thin litter or crust labelled soil at 1 cm, or a real model limit.
+
+**Library change (2026-12-30, user approved).** `build_endmember_library.py`: lichen_rock → class soil (`--lichen-npv` restores); new `stratum` column, wood / wood_crown = `canopy` (stratum_only, out of the general bundle; for CHM ≥ 2 m), dryland row = `dryland_shrub`. Drone ground wood (`wood_ground`: Task B wood + Task C NPV ≥ 0.8 with wood ≥ 0.5; 27 pixels, 7 sites; k = 5) is behind `--ground-wood`, off: it brought the Task C bias back to +0.20 even leave-one-site-out, the same mixture effect as the snags. Rebuilt with the 2018 library, its dryland row, the pooling test, the CRBU variants and the substrate libraries.
+
+| Test | Library | NPV bias | NPV RMSE | soil bias |
+|---|---|---|---|---|
+| Task C (246 stratified px) | before (post-review) | +0.201 | 0.312 | −0.198 |
+| | rebuilt | +0.118 | 0.282 | −0.087 |
+| | rebuilt + wood_ground | +0.223 | 0.332 | −0.179 |
+| Task A cells (48, non-dryland) | before | +0.130 | 0.260 | −0.165 |
+| | rebuilt | +0.055 | 0.272 | −0.056 |
+| 4f CV, held-out plot cells (56) | base, 2026-12-22 | +0.13 | | −0.15 (r 0.65) |
+| | base, rebuilt | +0.05 | | −0.03 (r 0.44) |
+
+- Rebuilt Task C by domain: ALMO +0.14, CRBU +0.15, UPTA +0.06. Pure NPV → 0.77 NPV (0.85 before): the cost of losing snag members on ground wood. Pure rock → 0.29 (0.43).
+- The rebuild is +0.04 worse than relabelling the old members in place (+0.077), because reselection changes the litter picks; within noise for n = 246, and the rebuild is the consistent one.
+- NPV correlation on plot cells stays weak (r ≈ 0.1), and soil r fell; the bias fix is not a precision fix. Task B outcrop / dark-soil pixels still unmix at ~0.48 NPV.
 
 ## In-situ spectra (2025)
 
@@ -750,9 +784,9 @@ separates lichen from litter better.
 
 - **Snow:** summer flights leave only aged residual patches (r2 now finds them above 3500 m). Candidates come
   from the high-elevation tiles; a polygon pass may be needed.
-- **Lichen on rock:** a separate endmember, part of soil/rock, or part of NPV?
-  Decide in stage 4 from how `lichen_rock` candidates match the in-situ
-  lichen-on-rock targets and from residuals.
+- **Lichen on rock:** decided 2026-12-30 (user): class soil. Drone Task C shows the
+  `lichen_rock` candidates are 76% rock, 18% lichen, 0 litter; as NPV they pulled
+  rock to NPV. See "Task C results".
 - **Soil/rock sub-bundles:** add a geology stratifier (shale / granite /
   talus) if one class bundle leaves structured residuals.
 - **NPV vs soil:** the cellulose and lignin features (CAI, NDLI) are weak in

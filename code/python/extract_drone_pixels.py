@@ -15,7 +15,12 @@ Output: drone_aop_spectra_2025.parquet, one row per point:
   no-data as NaN. One bounding-box read per 500 x 500 store block, resumable
   parts under drone_aop_parts_2025/, retries on S3 stalls.
 
+  --subs: instead, the Task C substrate pixels (subs.csv) -> 
+  drone_substrate_spectra_<Y>.parquet (kind = "sub", key = sub_id). Only the
+  points are pulled from each block, so it also runs locally (~10 s per block).
+
   python code/python/extract_drone_pixels.py
+  python code/python/extract_drone_pixels.py --subs
 """
 
 from __future__ import annotations
@@ -49,17 +54,24 @@ def load_points(d: Path) -> pd.DataFrame:
     return pd.concat([p.drop(columns="pixel_id"), cc.drop(columns="cell_id")], ignore_index=True)
 
 
+def load_subs(d: Path) -> pd.DataFrame:
+    s = pd.read_csv(d / "subs.csv")[["sub_id", "domain", "x", "y"]]
+    return s.rename(columns={"sub_id": "key"}).assign(kind="sub", label=None, dx=0, dy=0)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     ap.add_argument("--dir", type=Path, default=Path("data/derived/drone_review"))
     ap.add_argument("--year", type=int, default=2025)
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--retries", type=int, default=8)
+    ap.add_argument("--subs", action="store_true", help="Task C substrate pixels instead.")
     a = ap.parse_args()
     logging.basicConfig(level="INFO", format="%(asctime)s  %(levelname)-8s %(message)s",
                         datefmt="%H:%M:%S")
-    pts = load_points(a.dir)
-    parts = a.dir / f"drone_aop_parts_{a.year}"
+    import xarray as xr
+    pts = load_subs(a.dir) if a.subs else load_points(a.dir)
+    parts = a.dir / (f"drone_sub_parts_{a.year}" if a.subs else f"drone_aop_parts_{a.year}")
     parts.mkdir(exist_ok=True)
     failed = []
     for dom, g in pts.groupby("domain"):
@@ -81,17 +93,23 @@ def main() -> int:
                 return True
             for attempt in range(a.retries):
                 try:
-                    i0, j0 = b.i.min(), b.j.min()
-                    cube = np.asarray(da.isel(northing=slice(i0, b.i.max() + 1),
-                                              easting=slice(j0, b.j.max() + 1)).values, np.float32)
+                    if a.subs:                          # scattered points: no bounding cube
+                        X = np.asarray(da.isel(northing=xr.DataArray(b.i.to_numpy(), dims="p"),
+                                               easting=xr.DataArray(b.j.to_numpy(), dims="p"))
+                                       .values, np.float32).T
+                    else:
+                        i0, j0 = b.i.min(), b.j.min()
+                        cube = np.asarray(da.isel(northing=slice(i0, b.i.max() + 1),
+                                                  easting=slice(j0, b.j.max() + 1)).values, np.float32)
                     break
                 except Exception as e:                  # noqa: BLE001  transient S3 stalls
                     logger.warning("%s block %s retry %d: %s", dom, (bi, bj), attempt + 1, str(e)[:100])
                     time.sleep(10 * (attempt + 1))
             else:
                 return False
-            cube[cube <= NO_DATA_SENTINEL] = np.nan
-            X = cube[:, b.i.to_numpy() - i0, b.j.to_numpy() - j0].T
+            if not a.subs:
+                X = cube[:, b.i.to_numpy() - i0, b.j.to_numpy() - j0].T
+            X[X <= NO_DATA_SENTINEL] = np.nan
             out = pd.concat([b.drop(columns=["bi", "bj"]).reset_index(drop=True),
                              pd.DataFrame(X, columns=[f"rfl1_band_{k + 1}" for k in range(X.shape[1])])],
                             axis=1)
@@ -107,7 +125,7 @@ def main() -> int:
         logger.error("%d blocks failed (%s); rerun to retry", len(failed), failed)
         return 1
     df = pd.concat([pd.read_parquet(f) for f in sorted(parts.glob("*.parquet"))], ignore_index=True)
-    out = a.dir / f"drone_aop_spectra_{a.year}.parquet"
+    out = a.dir / (f"drone_substrate_spectra_{a.year}.parquet" if a.subs else f"drone_aop_spectra_{a.year}.parquet")
     df.to_parquet(out, index=False)
     logger.info("Wrote %s: %d points (%s)", out, len(df), df.kind.value_counts().to_dict())
     return 0
