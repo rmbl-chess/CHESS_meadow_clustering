@@ -54,6 +54,14 @@ def load_points(d: Path) -> pd.DataFrame:
     return pd.concat([p.drop(columns="pixel_id"), cc.drop(columns="cell_id")], ignore_index=True)
 
 
+def load_drys(d: Path) -> pd.DataFrame:
+    """Task D cells: the 3x3 pixels around each cell centre, kind "dry"."""
+    c = pd.read_csv(d / "drys.csv")[["dry_id", "domain", "x", "y"]]
+    cc = pd.concat([c.assign(dx=dx, dy=dy, x=c.x + dx, y=c.y + dy)
+                    for dx in (-1, 0, 1) for dy in (-1, 0, 1)], ignore_index=True)
+    return cc.rename(columns={"dry_id": "key"}).assign(kind="dry", label=None)
+
+
 def load_subs(d: Path) -> pd.DataFrame:
     s = pd.read_csv(d / "subs.csv")[["sub_id", "domain", "x", "y"]]
     return s.rename(columns={"sub_id": "key"}).assign(kind="sub", label=None, dx=0, dy=0)
@@ -66,12 +74,15 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--retries", type=int, default=8)
     ap.add_argument("--subs", action="store_true", help="Task C substrate pixels instead.")
+    ap.add_argument("--drys", action="store_true", help="Task D dryland cells (3x3 pixels) instead.")
     a = ap.parse_args()
     logging.basicConfig(level="INFO", format="%(asctime)s  %(levelname)-8s %(message)s",
                         datefmt="%H:%M:%S")
     import xarray as xr
-    pts = load_subs(a.dir) if a.subs else load_points(a.dir)
-    parts = a.dir / (f"drone_sub_parts_{a.year}" if a.subs else f"drone_aop_parts_{a.year}")
+    scattered = a.subs or a.drys
+    pts = load_subs(a.dir) if a.subs else load_drys(a.dir) if a.drys else load_points(a.dir)
+    tag = "sub" if a.subs else "dry" if a.drys else "aop"
+    parts = a.dir / f"drone_{tag}_parts_{a.year}"
     parts.mkdir(exist_ok=True)
     failed = []
     for dom, g in pts.groupby("domain"):
@@ -93,7 +104,7 @@ def main() -> int:
                 return True
             for attempt in range(a.retries):
                 try:
-                    if a.subs:                          # scattered points: no bounding cube
+                    if scattered:                       # scattered points: no bounding cube
                         X = np.asarray(da.isel(northing=xr.DataArray(b.i.to_numpy(), dims="p"),
                                                easting=xr.DataArray(b.j.to_numpy(), dims="p"))
                                        .values, np.float32).T
@@ -107,7 +118,7 @@ def main() -> int:
                     time.sleep(10 * (attempt + 1))
             else:
                 return False
-            if not a.subs:
+            if not scattered:
                 X = cube[:, b.i.to_numpy() - i0, b.j.to_numpy() - j0].T
             X[X <= NO_DATA_SENTINEL] = np.nan
             out = pd.concat([b.drop(columns=["bi", "bj"]).reset_index(drop=True),
@@ -125,7 +136,8 @@ def main() -> int:
         logger.error("%d blocks failed (%s); rerun to retry", len(failed), failed)
         return 1
     df = pd.concat([pd.read_parquet(f) for f in sorted(parts.glob("*.parquet"))], ignore_index=True)
-    out = a.dir / (f"drone_substrate_spectra_{a.year}.parquet" if a.subs else f"drone_aop_spectra_{a.year}.parquet")
+    out = a.dir / {"sub": f"drone_substrate_spectra_{a.year}.parquet", "dry": f"drone_dryland_spectra_{a.year}.parquet",
+                   "aop": f"drone_aop_spectra_{a.year}.parquet"}[tag]
     df.to_parquet(out, index=False)
     logger.info("Wrote %s: %d points (%s)", out, len(df), df.kind.value_counts().to_dict())
     return 0

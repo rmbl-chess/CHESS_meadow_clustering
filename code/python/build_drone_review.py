@@ -14,6 +14,13 @@ unmixing validation and the substrate / dryland-shrub endmembers
              cells.csv          Task A: 3x3 m AOP-aligned cells for point
                                 intercept (5x5 points, 0.6 m spacing)
              pixels.csv         Task B: 1 m AOP pixels of bare substrate / NPV
+  sample-dry         drys.csv     Task D: 3x3 m cells for dryland-shrub point
+                                  intercept (as Task A) at the sites with dryland
+                                  evidence, stratified by AOP index-space distance
+                                  to dev-site sage / bitterbrush crown pixels x drone
+                                  green; half at test sites. Lidar CHM only screens
+                                  out forest (3x3 max < 2 m); it never selects shrubs,
+                                  which lidar and drone CHM both miss when short.
   sample-sub         subs.csv     Task C: 1 m AOP pixels for point-intercept
                                   substrate fractions (4x4 points, 0.25 m),
                                   stratified by AOP CAI x drone green, plus the
@@ -26,6 +33,7 @@ unmixing validation and the substrate / dryland-shrub endmembers
                                    plot-centred cells)
              drone_pixels_<Y>.csv  per-pixel substrate / NPV labels
              drone_substrate_<Y>.csv  Task C per-pixel point fractions
+             drone_dryland_cells_<Y>.csv  Task D per-cell point fractions
 
 Registration: drone RGB is box-averaged onto the AOP 1 m grid at a range of
 sub-metre shifts (0.25 m steps to +-4 m, then 0.125 m); the shift with the
@@ -93,6 +101,13 @@ SUB_LABELS = {"1": "gv", "2": "litter", "3": "wood", "4": "soil", "5": "rock", "
 # x drone green at 12.5 cm (< 0.1 bare, 0.1-0.35 partly green)
 SUB_CAI = (-np.inf, -0.005, 0.01, 0.03, np.inf)
 SUB_GREEN = (0.0, 0.1, 0.35)
+# Task D (2026-12-30): sites with dryland evidence (2025 plots, crowns or Task A cells)
+DRY_SITES = {"dev": ["AlmontSouth", "SpringCreek", "UpperUpper", "SlideRockRoad", "TaylorRiverRoadLower",
+                     "TrailCreek"],
+             "test": ["AlmontNorth", "GothicTownsiteDryMeadow", "OneMileUpper"]}
+DRY_INDICES = ["ndvi", "evi2", "ndwi", "pri", "ndli", "cai", "red_edge_slope", "l2_norm"]
+DRY_GENERA = ("Artemisia", "Chrysothamnus", "Ericameria", "Purshia")
+DRY_HERBACEOUS = ("frigida", "dracunculus", "campestris")
 INDICES_URL = ("https://rmbl-chess-data.s3.us-east-2.amazonaws.com/AOP/spectrometer/derived/"
                "indices_v1/{d}_{y}_indices_v1.tif")
 PIXEL_LABELS = {"1": "soil_dark", "2": "soil_mid", "3": "soil_light", "4": "gravel_talus",
@@ -555,6 +570,127 @@ def aop_index(P: pd.DataFrame, name: str, year: int) -> np.ndarray:
     return v
 
 
+def aop_indices(P: pd.DataFrame, names: list[str], year: int, mean3: bool) -> np.ndarray:
+    """indices_v1 bands at P (columns domain, site, x, y); one window read per site and
+    band; mean3 = 3x3 mean (nan-aware) around each pixel."""
+    import rasterio
+    from rasterio.windows import from_bounds
+    from scipy.ndimage import uniform_filter
+    out = np.full((len(P), len(names)), np.nan, np.float32)
+    for (dom, s), g in P.groupby(["domain", "site"]):
+        with rasterio.open("/vsicurl/" + INDICES_URL.format(d=dom, y=year)) as src:
+            x0, x1, y0, y1 = g.x.min() - 2, g.x.max() + 2, g.y.min() - 2, g.y.max() + 2
+            win = from_bounds(x0, y0, x1, y1, src.transform).round_offsets().round_lengths()
+            t = src.window_transform(win)
+            c = np.floor((g.x.to_numpy() - t.c) / t.a).astype(int)
+            r = np.floor((g.y.to_numpy() - t.f) / t.e).astype(int)
+            for j, nm in enumerate(names):
+                b = src.descriptions.index(nm) + 1
+                arr = src.read(b, window=win, masked=True, boundless=True).astype(np.float32).filled(np.nan)
+                arr *= src.scales[b - 1]
+                if mean3:
+                    ok = np.isfinite(arr)
+                    num = uniform_filter(np.where(ok, arr, 0), 3, mode="constant")
+                    den = uniform_filter(ok.astype(np.float32), 3, mode="constant")
+                    arr = np.where(den > 0, num / np.maximum(den, 1e-6), np.nan)
+                out[P.index.get_indexer(g.index), j] = arr[r, c]
+    return out
+
+
+LIDAR_CHM = {"ALMO": "CHESS25_ALMO_CHM_1m_v1.tif", "CRBU": "CHESS25_CRBU_CHM_1m_v2.tif",
+             "UPTA": "CHESS25_UPTA_CHM_1m_v1.tif"}
+LIDAR_DIR = UAS.parent / "AOP_mosaics" / "NEON_delivered"
+
+
+def chm_max3(P: pd.DataFrame) -> np.ndarray:
+    """Max of the 2025 lidar CHM (1 m) over the 3x3 cell around each pixel. Lidar misses
+    short shrubs, so this only screens out tall canopy; it never gates on shrubs."""
+    import rasterio
+    from rasterio.windows import from_bounds
+    from scipy.ndimage import maximum_filter
+    out = np.full(len(P), np.nan, np.float32)
+    for (dom, s), g in P.groupby(["domain", "site"]):
+        with rasterio.open(LIDAR_DIR / LIDAR_CHM[dom]) as src:
+            win = from_bounds(g.x.min() - 2, g.y.min() - 2, g.x.max() + 2, g.y.max() + 2,
+                              src.transform).round_offsets().round_lengths()
+            a = src.read(1, window=win, boundless=True, fill_value=np.nan).astype(np.float32)
+            t = src.window_transform(win)
+        a[(a < -1) | (a > 80)] = np.nan
+        m = maximum_filter(np.nan_to_num(a, nan=99.0), 3, mode="nearest")    # nodata counts as tall
+        c = np.floor((g.x.to_numpy() - t.c) / t.a).astype(int)
+        r = np.floor((g.y.to_numpy() - t.f) / t.e).astype(int)
+        out[P.index.get_indexer(g.index)] = m[r, c]
+    return out
+
+
+def dry_reference(year: int) -> pd.DataFrame:
+    """Pixels of the 2025 dryland-shrub crowns at dev sites (ESS-DIVE site extraction)."""
+    sr = pd.read_csv("data/derived/shrub_records.csv")
+    sr = sr[(sr.Year == year) & sr.genus.isin(DRY_GENERA) & ~sr.species.isin(DRY_HERBACEOUS)]
+    sp = pd.read_csv(f"data/raw/ESS-DIVE-Spectra/site_extraction_spectra_{year} (1).csv",
+                     usecols=["site_number", "domain", "sampling_area", "site_type", "x_utm", "y_utm"])
+    sp = sp[(sp.site_type == "Shrub") & sp.site_number.isin(sr.site_number)]
+    split = pd.read_csv("data/small_reference/benchmark_site_split.csv")
+    sp["site"] = sp.sampling_area.map(dict(zip(split.sampling_area, split.site)))
+    sp = sp[sp.site.isin(DRY_SITES["dev"])]
+    return sp.rename(columns={"x_utm": "x", "y_utm": "y"})[["domain", "site", "site_number", "x", "y"]] \
+        .reset_index(drop=True)
+
+
+def sample_dry(a: argparse.Namespace) -> int:
+    """Task D: dryland-shrub cells. Strata = AOP index-space distance to dev-site dryland
+    crown pixels (tertiles of the pool) x drone green (3x3), per split, spread across sites."""
+    out = a.out
+    z = load_sites(out)
+    z = {s: d for s, d in z.items() if s in DRY_SITES["dev"] + DRY_SITES["test"]}
+    rng = np.random.RandomState(a.seed + 11)
+    P = pixel_pool(z)
+    pool = P[(P.shadow3 < 0.3) & P.ndvi3.between(a.ndvi_min, a.ndvi_max)].reset_index(drop=True)
+    pool["chm_max3"] = chm_max3(pool)
+    n0 = len(pool)
+    pool = pool[pool.chm_max3 < a.chm_max].reset_index(drop=True)          # no forest canopy in the cell
+    logger.info("Task D: lidar CHM 3x3 max < %.1f m keeps %d of %d pool pixels", a.chm_max, len(pool), n0)
+    ref = dry_reference(a.year)
+    R = aop_indices(ref, DRY_INDICES, a.year, mean3=False)
+    R = R[np.isfinite(R).all(1)]
+    X = aop_indices(pool, DRY_INDICES, a.year, mean3=True)
+    ok = np.isfinite(X).all(1)
+    pool, X = pool[ok].reset_index(drop=True), X[ok]
+    mu, sd = np.median(R, 0), R.std(0) + 1e-6
+    Z = (R - mu) / sd
+    icov = np.linalg.pinv(np.cov(Z, rowvar=False) + 0.05 * np.eye(Z.shape[1]))
+    D = (X - mu) / sd
+    pool["dry_score"] = np.sqrt(np.einsum("ij,jk,ik->i", D, icov, D))     # Mahalanobis distance
+    # bins anchored on the reference crowns' own distances: near = inside 75% of them
+    dref = np.sqrt(np.einsum("ij,jk,ik->i", Z, icov, Z))
+    edges = [-np.inf, np.quantile(dref, 0.75), 1.5 * np.quantile(dref, 0.99), np.inf]
+    pool["score_bin"] = pd.cut(pool.dry_score, edges, labels=["near", "mid", "far"])
+    logger.info("Task D: distance bins %s; pool share %s", np.round(edges[1:3], 2),
+                pool.score_bin.value_counts(normalize=True).round(3).to_dict())
+    pool["green_bin"] = pd.cut(pool.green3, [-1, 0.25, 0.5, 2], labels=["g_low", "g_mid", "g_high"])
+    pool["split"] = np.where(pool.site.isin(DRY_SITES["test"]), "test", "dev")
+    pool["stratum"] = pool.score_bin.astype(str) + "_" + pool.green_bin.astype(str)
+    logger.info("Task D: %d reference crown pixels (dev sites); pool %d pixels at %d sites\n%s", len(R),
+                len(pool), pool.site.nunique(),
+                pool.groupby(["split", "stratum"]).size().unstack(fill_value=0).to_string())
+    C = pd.read_csv(out / "cells.csv")
+    taken = list(zip(C.x, C.y))                   # keep >= --min-dist from Task A cells
+    picks = []
+    for (sp_, st), g in pool.groupby(["split", "stratum"], observed=True):
+        g = g.sample(frac=1, random_state=rng)
+        g = g[g.groupby("site").cumcount() < a.n_dry_per_stratum]   # spread over sites
+        picks.append(pick_spaced(g, a.n_dry_per_stratum, a.min_dist, taken, rng))
+    Dd = pd.concat(picks, ignore_index=True)
+    Dd["dry_id"] = [f"D{i:03d}" for i in range(1, len(Dd) + 1)]
+    Dd = Dd[["dry_id", "site", "domain", "split", "stratum", "x", "y", "dry_score", "green3", "shadow3",
+             "ndvi3", "chm_max3"]]
+    Dd.to_csv(out / "drys.csv", index=False)
+    logger.info("Task D: %d cells -> %s\n%s\nby site: %s", len(Dd), out / "drys.csv",
+                Dd.groupby(["split", "stratum"]).size().unstack(fill_value=0).to_string(),
+                Dd.site.value_counts().to_dict())
+    return 0
+
+
 def sample_sub(a: argparse.Namespace) -> int:
     """Task C: substrate point-intercept pixels, independent of the candidate rules."""
     out = a.out
@@ -650,7 +786,9 @@ def build(a: argparse.Namespace) -> int:
     X["chip"] = [chip_key(r.site, r.x, r.y) for r in X.itertuples()]
     S = pd.read_csv(out / "subs.csv") if (out / "subs.csv").exists() else pd.DataFrame(columns=["sub_id", "site", "x", "y"])
     S["chip"] = [chip_key(r.site, r.x, r.y) for r in S.itertuples()]
-    jobs = list({(r.chip, r.site, r.x, r.y) for df in (C, X, S) for r in df.itertuples()})
+    Dd = pd.read_csv(out / "drys.csv") if (out / "drys.csv").exists() else pd.DataFrame(columns=["dry_id", "site", "x", "y"])
+    Dd["chip"] = [chip_key(r.site, r.x, r.y) for r in Dd.itertuples()]
+    jobs = list({(r.chip, r.site, r.x, r.y) for df in (C, X, S, Dd) for r in df.itertuples()})
 
     def work(j):
         i, s, x, y = j
@@ -674,6 +812,7 @@ def build(a: argparse.Namespace) -> int:
                                     random_state=np.random.RandomState(a.seed + 7)))
     qa_p = set(X.pixel_id.sample(frac=a.qa_frac, random_state=rng))
     qa_s = set(S.sub_id.sample(frac=a.qa_frac, random_state=np.random.RandomState(a.seed + 3)))
+    qa_d = set(Dd.dry_id.sample(frac=a.qa_frac, random_state=np.random.RandomState(a.seed + 11)))
 
     def clean(d):
         return {k: (None if isinstance(v, float) and not np.isfinite(v) else
@@ -684,10 +823,15 @@ def build(a: argparse.Namespace) -> int:
         point_offsets=POINT_OFFSETS, cell_labels=CELL_LABELS, pixel_labels=PIXEL_LABELS,
         sub_offsets=SUB_OFFSETS, sub_labels=SUB_LABELS,
         subs=[clean(dict(r._asdict(), qa=r.sub_id in qa_s)) for r in S.itertuples(index=False)],
+        drys=[clean(dict(r._asdict(), qa=r.dry_id in qa_d)) for r in Dd.itertuples(index=False)],
+        # labels are keyed by dry_id; a resample reuses ids, so the page drops Task D labels
+        # saved against another sample (Tasks A-C untouched)
+        dry_version=(__import__("hashlib").md5((out / "drys.csv").read_bytes()).hexdigest()[:10]
+                     if (out / "drys.csv").exists() else ""),
         cells=[clean(dict(r._asdict(), qa=r.cell_id in qa_c)) for r in C.drop(columns=[]).itertuples(index=False)],
         pixels=[clean(dict(r._asdict(), qa=r.pixel_id in qa_p)) for r in X.itertuples(index=False)],
         sites=info.reset_index()[["site", "offset_e", "offset_n", "r_best"]].to_dict("records"))
-    for rec in data["cells"] + data["pixels"] + data["subs"]:
+    for rec in data["cells"] + data["pixels"] + data["subs"] + data["drys"]:
         for k, v in list(rec.items()):
             if isinstance(v, (np.integer, np.bool_)):
                 rec[k] = v.item()
@@ -696,6 +840,7 @@ def build(a: argparse.Namespace) -> int:
     shutil.copy(TEMPLATE, out / "index.html")
     logger.info("Wrote %s (%d cells, %d pixels, %d substrate pixels; QA %d + %d + %d)", out / "index.html",
                 len(C), len(X), len(S), len(qa_c), len(qa_p), len(qa_s))
+    logger.info("  Task D: %d dryland cells, QA %d", len(Dd), len(qa_d))
     return 0
 
 
@@ -748,6 +893,23 @@ def apply(a: argparse.Namespace) -> int:
         res.to_csv(out / f"drone_substrate_{a.year}.csv", index=False)
         logger.info("substrate pixels: %d of %d fully labelled -> %s",
                     res.n_points.eq(len(SUB_OFFSETS) ** 2).sum(), len(S), out / f"drone_substrate_{a.year}.csv")
+    if (out / "drys.csv").exists():
+        Dd = pd.read_csv(out / "drys.csv")
+        dl = lab[(lab.task == "dry") & (lab["pass"] == "main")]
+        cnt = dl.pivot_table(index="item_id", columns="label", values="point", aggfunc="count", fill_value=0)
+        for k in CELL_LABELS.values():
+            if k not in cnt:
+                cnt[k] = 0
+        n = cnt.sum(axis=1)
+        fr = cnt.div(n, axis=0).add_prefix("drone_")
+        fr["n_points"] = n
+        sunlit = n - cnt["shadow"] - cnt["other"]
+        for k in ("gv", "dryland_shrub", "npv", "soil", "rock"):
+            fr[f"drone_{k}_sunlit"] = cnt[k] / sunlit.replace(0, np.nan)
+        res = Dd.merge(fr, left_on="dry_id", right_index=True, how="left")
+        res.to_csv(out / f"drone_dryland_cells_{a.year}.csv", index=False)
+        logger.info("dryland cells: %d of %d fully labelled -> %s", res.n_points.eq(len(POINT_OFFSETS) ** 2).sum(),
+                    len(Dd), out / f"drone_dryland_cells_{a.year}.csv")
     # QA agreement
     q = lab[lab["pass"] == "qa"]
     if len(q):
@@ -781,6 +943,12 @@ def build_parser() -> argparse.ArgumentParser:
     sa.add_argument("--n-pixels", type=int, default=360)
     sa.add_argument("--n-dryland-pool", type=int, default=600,
                     help="Dryland candidate cells whose shrub cover is measured for the tertiles.")
+    sd = sp.add_parser("sample-dry")
+    sd.add_argument("--n-dry-per-stratum", type=int, default=5, help="Cells per split x stratum (9 strata).")
+    sd.add_argument("--min-dist", type=float, default=6.0, help="Min spacing (m), also from Task A cells.")
+    sd.add_argument("--chm-max", type=float, default=2.0, help="Max lidar CHM (m) anywhere in the 3x3 cell.")
+    sd.add_argument("--ndvi-min", type=float, default=0.15)
+    sd.add_argument("--ndvi-max", type=float, default=0.80)
     ss = sp.add_parser("sample-sub")
     ss.add_argument("--n-sub-stratum", type=int, default=12, help="Task C pixels per domain x stratum.")
     ss.add_argument("--n-soil-cand-per-site", type=int, default=2)
@@ -798,7 +966,7 @@ def main() -> int:
     a = build_parser().parse_args()
     logging.basicConfig(level=a.log_level, format="%(asctime)s  %(levelname)-7s  %(message)s",
                         datefmt="%H:%M:%S")
-    return {"prepare": prepare, "sample": sample, "sample-sub": sample_sub, "build": build, "apply": apply}[a.cmd](a)
+    return {"prepare": prepare, "sample": sample, "sample-sub": sample_sub, "sample-dry": sample_dry, "build": build, "apply": apply}[a.cmd](a)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,162 @@
+#!/usr/bin/env python
+"""
+build_benchmarks.py — assemble the unmixing benchmark sets that need new work
+(docs/unmixing_plan.md, "Metrics, thresholds and benchmarks"). Outputs go to
+data/derived/benchmarks/ (gitignored); the splits are committed in
+data/small_reference/benchmark_site_split.csv and dead_crowns_2025.csv.
+
+  crowns   B6: every 2025 AOP pixel >= --min-cover inside a dead crown shifted
+           into the AOP frame (all 392 crowns, any NDVI), with spectra from the
+           icechunk store (extract_endmember_spectra.py, local).
+             dead_crown_pixels_2025.parquet  site, fid, species, split, usable
+                                              crown, cover, chm, ndvi, rfl1_*
+  stable   B8: CRBU 2018 <-> 2025 stable-ground pairs from data already on disk.
+           Raw 2018 spectra: divide by endmember_gain_CRBU_2018.csv before use.
+             bare     year-effect v2 non-vegetated points, NDVI < 0.2 both years
+                      (240; independent of the gain fit, which used linked minerals)
+             conifer  linked 4d pairs of 2025 conifer candidates (alive in 2025:
+                      NDVI >= 0.78, CHM >= 3, so alive in 2018), homogeneous 3x3 in
+                      both years. NOT filtered by linked_keep, whose angle cut
+                      would remove real noise along with change.
+           Split dev / test by a 1 km checkerboard.
+             stable_ground_CRBU.parquet  kind, point_id, x, y, split, s25_*, s18_*
+
+  python code/python/build_benchmarks.py crowns
+  python code/python/build_benchmarks.py stable
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import shapely
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import refresh_crown_candidates as RC  # noqa: E402
+
+logger = logging.getLogger("build_benchmarks")
+OUT = Path("data/derived/benchmarks")
+
+
+def crowns(a: argparse.Namespace) -> int:
+    work = a.out / "crown_pixels"
+    work.mkdir(parents=True, exist_ok=True)
+    C = RC.load_crowns(a.crown_dir, a.crown_table)
+    tab = pd.read_csv(a.crown_table).set_index(["site", "fid"])
+    rows = []
+    for c in C.itertuples():
+        x0, y0, x1, y1 = c.geom.bounds
+        for x in np.arange(np.floor(x0), np.ceil(x1)) + 0.5:
+            for y in np.arange(np.floor(y0), np.ceil(y1)) + 0.5:
+                f = c.geom.intersection(shapely.box(x - 0.5, y - 0.5, x + 0.5, y + 0.5)).area
+                if f >= a.min_cover:
+                    rows.append(dict(domain=c.domain, site=c.site, crown_fid=c.fid, species=c.species,
+                                     x_utm=x, y_utm=y, cover=round(f, 3)))
+    P = pd.DataFrame(rows)
+    t = tab.loc[list(zip(P.site, P.crown_fid))]
+    P["split"] = t.split.to_numpy()
+    P["usable_crown"] = t.usable.to_numpy()
+    # a pixel can touch two crowns: keep its largest share
+    P = P.sort_values("cover", ascending=False).drop_duplicates(["domain", "x_utm", "y_utm"])
+    P["tile"] = [f"{int(x // 1000 * 1000)}_{int(y // 1000 * 1000)}" for x, y in zip(P.x_utm, P.y_utm)]
+    P["point_id"] = np.arange(1, len(P) + 1)
+    P["class"], P["subclass"] = "npv", "dead_crown_benchmark"
+    P["ndvi"] = 9.0           # no stage-1 NDVI: |NDVI| > 1 is skipped by the extractor's alignment check
+    logger.info("%d crown pixels >= %.2f inside (%s)", len(P), a.min_cover,
+                P.groupby(["domain", "split"]).size().to_dict())
+    doms = sorted(P.domain.unique())
+    for dom in doms:
+        RC.write_points_gpkg(P[P.domain == dom].drop(columns="domain").assign(domain=dom),
+                             work / f"endmember_candidates_{dom}_{a.year}.gpkg")
+    if not a.skip_extract:
+        subprocess.run([sys.executable, str(Path(__file__).with_name("extract_endmember_spectra.py")),
+                        "--domains", *doms, "--year", str(a.year), "--in-dir", str(work),
+                        "--out-dir", str(work), "--workers", str(a.workers)], check=True)
+    S = pd.concat([pd.read_parquet(work / f"endmember_spectra_{d}_{a.year}.parquet") for d in doms],
+                  ignore_index=True)
+    S = S.drop(columns=[c for c in S.columns if c.startswith("rfl3_")])
+    S["usable_crown"] = S.usable_crown.astype(bool)          # sqlite round trip: 0 / 1
+    if "crown_fid" not in S:      # parts extracted before the rename lost "fid" (the reader drops it)
+        S = S.merge(P[["domain", "x_utm", "y_utm", "crown_fid"]], on=["domain", "x_utm", "y_utm"])
+    out = a.out / f"dead_crown_pixels_{a.year}.parquet"
+    S.to_parquet(out, index=False)
+    u = S[S.usable_crown]
+    logger.info("Wrote %s: %d pixels (%d in usable crowns; test %d / dev %d)", out, len(S), len(u),
+                int((u.split == "test").sum()), int((u.split == "dev").sum()))
+    return 0
+
+
+def stable(a: argparse.Namespace) -> int:
+    em, v2 = Path("data/derived/endmembers"), Path("data/derived/year_effect_v2")
+    wl = pd.read_csv(em / "endmember_spectra_2025_wavelengths.csv").wavelength_nm.to_numpy()
+    nb = len(wl)
+    out = []
+    D = pd.read_parquet(v2 / "year_effect_v2_spectra.parquet")
+    wv = pd.read_csv(v2 / "year_effect_v2_spectra_wavelengths.csv").wavelength_nm.to_numpy()
+    if len(wv) != nb or np.abs(wv - wl).max() > 0.5:
+        raise SystemExit("year-effect v2 bands differ from the 2025 library bands")
+    c1 = [f"rfl_band_{i + 1}" for i in range(nb)]
+    x, y = D[D.year == 2018].set_index("point_id"), D[D.year == 2025].set_index("point_id")
+    ids = x.index.intersection(y.index)
+    x, y = x.loc[ids], y.loc[ids]
+    bare = ((x.point_type == "non_vegetated") & (x.ndvi < 0.2) & (y.ndvi < 0.2)).to_numpy()
+    out.append(pd.concat([pd.DataFrame(dict(kind="bare", point_id=ids[bare], x_utm=y.x_utm[bare].to_numpy(),
+                                            y_utm=y.y_utm[bare].to_numpy())),
+                          pd.DataFrame(y[c1].to_numpy(np.float32)[bare], columns=[f"s25_{i + 1}" for i in range(nb)]),
+                          pd.DataFrame(x[c1].to_numpy(np.float32)[bare], columns=[f"s18_{i + 1}" for i in range(nb)])],
+                         axis=1))
+    pts = pd.read_parquet(em / "endmember_link_points_CRBU_2018.parquet")
+    raw = pd.read_parquet(em / "endmember_link_spectra_CRBU_2018.parquet")
+    rv = pd.read_parquet(em / f"endmember_review_{a.year}.parquet", columns=["domain", "point_id", "chm", "ndvi"])
+    rv = rv[rv.domain == "CRBU"]
+    c = pts[pts.subclass.eq("conifer")].merge(rv, on="point_id").merge(
+        raw[["point_id", "sa3_mean"] + [f"rfl1_band_{i + 1}" for i in range(nb)]], on="point_id",
+        suffixes=("", "_t"))
+    c = c[(c.ndvi >= 0.78) & (c.chm >= 3) & (c.sa3_mean <= a.homog_max) & (c.sa3_mean_t <= a.homog_max)]
+    out.append(pd.concat([pd.DataFrame(dict(kind="conifer", point_id=c.point_id.to_numpy(),
+                                            x_utm=c.x_utm.to_numpy(), y_utm=c.y_utm.to_numpy())),
+                          pd.DataFrame(c[[f"base_band_{i + 1}" for i in range(nb)]].to_numpy(np.float32),
+                                       columns=[f"s25_{i + 1}" for i in range(nb)]),
+                          pd.DataFrame(c[[f"rfl1_band_{i + 1}" for i in range(nb)]].to_numpy(np.float32),
+                                       columns=[f"s18_{i + 1}" for i in range(nb)])], axis=1))
+    S = pd.concat(out, ignore_index=True)
+    S.insert(4, "split", np.where(((S.x_utm // 1000) + (S.y_utm // 1000)) % 2 == 0, "dev", "test"))
+    a.out.mkdir(parents=True, exist_ok=True)
+    f = a.out / "stable_ground_CRBU.parquet"
+    S.to_parquet(f, index=False)
+    logger.info("Wrote %s: %s", f, S.groupby(["kind", "split"]).size().to_dict())
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--year", type=int, default=2025)
+    p.add_argument("--out", type=Path, default=OUT)
+    p.add_argument("--workers", type=int, default=6)
+    p.add_argument("--log-level", default="INFO")
+    sp = p.add_subparsers(dest="cmd", required=True)
+    c = sp.add_parser("crowns")
+    c.add_argument("--crown-dir", type=Path, default=RC.CROWN_DIR)
+    c.add_argument("--crown-table", type=Path, default=Path("data/small_reference/dead_crowns_2025.csv"))
+    c.add_argument("--min-cover", type=float, default=0.5)
+    c.add_argument("--skip-extract", action="store_true")
+    st = sp.add_parser("stable")
+    st.add_argument("--homog-max", type=float, default=2.0, help="sa3_mean (deg) for a homogeneous 3x3.")
+    return p
+
+
+def main() -> int:
+    a = build_parser().parse_args()
+    logging.basicConfig(level=a.log_level, format="%(asctime)s  %(levelname)-7s  %(message)s",
+                        datefmt="%H:%M:%S")
+    return {"crowns": crowns, "stable": stable}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

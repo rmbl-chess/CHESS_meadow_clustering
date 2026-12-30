@@ -1,0 +1,31 @@
+objective,metric,domain,target,minimum,direction,frozen,note
+1,plots_herb_bias,all,0.03,0.05,abs_le,False,field grass+forb share vs herbaceous GV (plots <= 10% other woody)
+1,plots_herb_bias,ALMO,0.05,0.08,abs_le,False,worst-domain bound
+1,plots_herb_bias,CRBU,0.05,0.08,abs_le,False,worst-domain bound
+1,plots_herb_bias,UPTA,0.05,0.08,abs_le,False,worst-domain bound
+1,plots_herb_mae,all,0.12,0.14,le,False,noise floor ~0.11 (footprint mismatch)
+1,plots_herb_slope,all,0.9,0.8,ge,False,calibration (Theil-Sen); upper bound 1.2 checked by eye
+1,cells_gv_r,all,0.85,0.75,ge,False,drone cells (sunlit GV incl. dryland)
+1,cells_gv_bias,all,0.03,0.05,abs_le,False,
+2,plots_detect_gt20_pred_gt010,all,0.9,0.8,ge,False,plots > 20% dryland shrub with predicted > 0.10
+2,plots_none_mean_pred,all,0.02,0.03,le,False,plots with no dryland shrub
+2,plots_none_share_pred_gt010,all,0.05,0.10,le,False,
+2,plots_gt20_bias,all,0.05,0.10,abs_le,False,
+3,crowns_recall_dead_ge03,all,0.85,0.75,ge,False,usable conifer dead crowns
+3,live_crowns_mean_dead,all,0.03,0.05,le,False,2025 live tree crowns (CHM >= 2 m)
+3,live_pixels_share_dead_gt03,all,0.05,0.10,le,False,
+4,stable_bare_gv_median_delta,CRBU,0.01,0.02,abs_le,False,2018 (/gain) minus 2025
+4,stable_bare_npv_median_delta,CRBU,0.01,0.02,abs_le,False,
+4,stable_bare_soil_median_delta,CRBU,0.01,0.02,abs_le,False,
+4,stable_bare_soil_p95_abs_delta,CRBU,0.07,0.10,le,False,minimum detectable change
+4,stable_bare_npv_p95_abs_delta,CRBU,0.07,0.10,le,False,
+4,stable_conifer_gv_median_delta,CRBU,0.01,0.02,abs_le,False,
+4,stable_conifer_npv_median_delta,CRBU,0.01,0.02,abs_le,False,
+4,stable_conifer_gv_p95_abs_delta,CRBU,0.07,0.10,le,False,
+4,stable_conifer_npv_p95_abs_delta,CRBU,0.07,0.10,le,False,
+5,svd_provisional_misfit_median,all,0.02,0.03,le,False,provisional EMs until the published / local sets exist
+5,svd_provisional_share_out_of_range,all,0.05,0.10,le,False,
+guard,taskc_npv_bias,all,0.09,0.15,abs_le,False,secondary: must not regress > 0.03 from +0.12
+guard,pure_npv_own_class_share,all,0.8,0.7,ge,False,
+guard,pure_soil_own_class_share,all,0.8,0.7,ge,False,
+guard,pure_rock_own_class_share,all,0.8,0.7,ge,False,

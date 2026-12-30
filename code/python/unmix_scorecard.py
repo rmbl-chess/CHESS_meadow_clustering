@@ -1,0 +1,411 @@
+#!/usr/bin/env python
+"""
+unmix_scorecard.py — score an endmember library against every objective at once
+(docs/unmixing_plan.md, "Metrics, thresholds and benchmarks").
+
+  --sets dev     (default) development sets only: tune on these.
+  --sets locked  locked test sets; refused unless every threshold in
+                 data/small_reference/scorecard_thresholds.csv is frozen.
+
+Unmixing (the stage-5 design, prototype): per domain, bundle NNLS with an
+implicit zero shade; members = the general bundle (stratum_only False), plus
+the canopy members (stratum canopy: wood, wood_crown) where CHM >= 2 m, plus the
+dryland_shrub row inside the dryland stratum (2025 class maps, classes whose
+training plots average >= 10% dryland shrub). Fractions are shade-normalized
+class sums: gv (dryland_shrub reported separately), npv, soil.
+Derived: herbaceous GV = gv outside the dryland stratum where CHM < 0.5 m;
+dead canopy = npv where CHM >= 2 m.
+
+Benchmarks (ids as in the plan):
+  obj1  B1 (2025 meadow plots; dev = the 11 dev sites, locked = the 7 test sites):
+        plot-mean pixel fractions vs field grass + forb cover share of live + NPV
+        + bare cover; plots with > 10% other woody cover are skipped.
+        B3a / B3b drone cells (targeted = dev, random = locked): sunlit GV.
+  obj2  B1 plots and drone dryland cells: dryland detection (> 20% field cover,
+        predicted > 0.10) and false presence (0% field cover).
+  obj3  B6 dead crowns (usable, conifers): crown-weighted mean dead share,
+        recall at 0.3. B6n live tree crowns (2025 site extraction): false dead.
+  obj4  B8 CRBU stable ground: 2018 (divided by the gain, 2018 library) vs 2025;
+        median and p95 |delta| per fraction, bare and conifer.
+  obj5  SVD (provisional EMs: library medians of soil_open+soil_bare, herb,
+        water): misfit, fractions outside [-0.05, 1.05].
+  guard Task C stratified pixels (dev only): NPV bias; pure-material recall.
+
+Each run appends long-format rows to data/small_reference/unmix_scorecard_log.csv
+(time, git commit, library, set, objective, metric, domain, n, value, target,
+minimum, pass).
+
+  python code/python/unmix_scorecard.py
+  python code/python/unmix_scorecard.py --library data/derived/endmembers/endmember_library_2025.csv
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import logging
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from scipy.optimize import nnls
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from prune_endmember_candidates import LIB_RANGE, band_mask, fill_bands  # noqa: E402
+
+logger = logging.getLogger("unmix_scorecard")
+
+EM = Path("data/derived/endmembers")
+DR = Path("data/derived/drone_review")
+BM = Path("data/derived/benchmarks")
+REF = Path("data/small_reference")
+CHM = Path("/Users/ian/Library/CloudStorage/GoogleDrive-ibreckhe@gmail.com/My Drive/BreckheimerLab2025/"
+           "Projects/CHESS/Data/AOP_mosaics/NEON_delivered")
+CHM_FILES = {"ALMO": "CHESS25_ALMO_CHM_1m_v1.tif", "CRBU": "CHESS25_CRBU_CHM_1m_v2.tif",
+             "UPTA": "CHESS25_UPTA_CHM_1m_v1.tif"}
+SITE_SPECTRA = Path("data/raw/ESS-DIVE-Spectra/site_extraction_spectra_2025 (1).csv")
+DRYLAND = {"Artemisia_tridentata", "Artemisia_cana", "Chrysothamnus", "Ericameria", "Purshia"}
+WOODY = {"Amelanchier", "Arctostaphylos", "Dasiphora", "Juniperus", "Mahonia", "Populus", "Prunus", "Ribes",
+         "Rosa", "Rubus", "Salix", "Sambucus", "Symphoricarpos", "Tetradymia", "Vaccinium",
+         "Other_Deciduous_Shrub", "Opuntia", "Yucca"}
+CANOPY_M, HERB_M = 2.0, 0.5
+CLASSES = ("gv", "npv", "soil")
+
+
+# ---------------------------------------------------------------- unmixing
+
+class Unmixer:
+    def __init__(self, lib: pd.DataFrame, wl: np.ndarray):
+        self.bc = [f"b{i + 1:03d}" for i in range(len(wl))]
+        lib = lib[lib["class"].isin(CLASSES)].copy()
+        lib["stratum"] = lib.get("stratum", pd.Series("", index=lib.index)).fillna("")
+        lib.loc[lib.subclass.eq("dryland_shrub"), "stratum"] = "dryland_shrub"
+        self.lib = lib
+        E = lib[self.bc].to_numpy(float)
+        self.mask = band_mask(wl, LIB_RANGE) & np.isfinite(E).all(0) & ~fill_bands(E)   # NEON fill: -0.01
+        self.cache = {}
+
+    def members(self, dom: str, canopy: bool, dryland: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        k = (dom, canopy, dryland)
+        if k not in self.cache:
+            L = self.lib[self.lib.domain.isin([dom, "all"])]
+            use = L.stratum.eq("") | (canopy & L.stratum.eq("canopy")) | (dryland & L.stratum.eq("dryland_shrub"))
+            L = L[use]
+            self.cache[k] = (L[self.bc].to_numpy(float).T[self.mask], L["class"].to_numpy(),
+                             L.subclass.eq("dryland_shrub").to_numpy())
+        return self.cache[k]
+
+    def run(self, X: np.ndarray, dom: np.ndarray, chm: np.ndarray, dry: np.ndarray) -> pd.DataFrame:
+        out = np.full((len(X), 6), np.nan)
+        Xm = X[:, self.mask]
+        for i in range(len(X)):
+            if not np.isfinite(Xm[i]).all():
+                continue
+            A, cl, ds = self.members(dom[i], bool(chm[i] >= CANOPY_M), bool(dry[i]))
+            w, r = nnls(A, Xm[i])
+            t = w.sum()
+            if t <= 0:
+                continue
+            out[i] = [w[(cl == "gv") & ~ds].sum() / t, w[ds].sum() / t, w[cl == "npv"].sum() / t,
+                      w[cl == "soil"].sum() / t, 1 - t, r / np.sqrt(len(Xm[i]))]
+        return pd.DataFrame(out, columns=["gv", "dryland", "npv", "soil", "shade", "rmse"])
+
+
+def chm_at(dom: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    import rasterio
+    out = np.full(len(x), np.nan)
+    for d in np.unique(dom):
+        k = dom == d
+        with rasterio.open(CHM / CHM_FILES[d]) as r:
+            v = np.array([s[0] for s in r.sample(zip(x[k], y[k]))], float)
+            v[(v < -1) | (v > 80)] = np.nan
+        out[k] = v
+    return out
+
+
+def dryland_at(dom: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    import build_drone_review as B
+    ds = B.dryland_classes()
+    out = np.zeros(len(x), bool)
+    for d in np.unique(dom):
+        k = dom == d
+        out[k] = np.isin(B.map_class(d, x[k], y[k]), list(ds))
+    return out
+
+
+# ---------------------------------------------------------------- metrics
+
+def stats(pred: pd.Series, truth: pd.Series) -> dict:
+    ok = pred.notna() & truth.notna()
+    p, t = pred[ok].to_numpy(float), truth[ok].to_numpy(float)
+    if len(p) < 3:
+        return dict(n=len(p))
+    from scipy.stats import theilslopes
+    return dict(n=len(p), bias=float(np.mean(p - t)), mae=float(np.mean(np.abs(p - t))),
+                r=float(np.corrcoef(p, t)[0, 1]) if np.std(p) > 0 and np.std(t) > 0 else np.nan,
+                slope=float(theilslopes(p, t)[0]) if np.std(t) > 0 else np.nan)
+
+
+class Log:
+    def __init__(self, a):
+        self.rows, self.a = [], a
+
+    def add(self, obj: str, metric: str, value, domain: str = "all", n=None):
+        self.rows.append(dict(objective=obj, metric=metric, domain=domain, n=n,
+                              value=None if value is None or (isinstance(value, float) and np.isnan(value))
+                              else round(float(value), 4)))
+
+    def addstats(self, obj: str, prefix: str, s: dict, domain: str = "all"):
+        for k in ("bias", "mae", "r", "slope"):
+            if k in s:
+                self.add(obj, f"{prefix}_{k}", s[k], domain, s["n"])
+
+
+# ---------------------------------------------------------------- benchmarks
+
+def plot_truth() -> pd.DataFrame:
+    c = pd.read_csv("data/derived/cover_combined.csv")
+    c = c[c.Year == 2025]
+    sp = [x for x in c.columns if x.endswith("_cover")]
+    name = {x: x[:-6] for x in sp}
+    gen = {x: name[x].split("_")[0] for x in sp}
+    dry = [x for x in sp if name[x] in DRYLAND or gen[x] in DRYLAND]
+    woody = [x for x in sp if (gen[x] in WOODY or name[x] in WOODY) and x not in dry]
+    nonveg = ["NPV_cover", "Bare_cover", "Other_Moss_Lichen_cover"]
+    herb = [x for x in sp if x not in dry + woody + nonveg and gen[x] != "Artemisia"
+            or name[x] in ("Artemisia_frigida", "Artemisia_dracunculus", "Artemisia_campestris")]
+    tot = c[sp].sum(axis=1)
+    return pd.DataFrame(dict(site_number=c.site_number, herb=c[herb].sum(axis=1) / tot,
+                             dryland=c[dry].sum(axis=1) / tot, woody=c[woody].sum(axis=1) / tot,
+                             npv=c["NPV_cover"] / tot, bare=c["Bare_cover"] / tot))
+
+
+def score_plots(U, wl, a, log: Log, split: str):
+    rc = [f"rfl_band_{i + 1}" for i in range(len(wl))]
+    d = pd.read_csv(SITE_SPECTRA, usecols=["site_number", "domain", "sampling_area", "site_type", "x_utm", "y_utm",
+                                           "shade"] + rc)
+    sites = pd.read_csv(REF / "benchmark_site_split.csv")
+    area = dict(zip(sites.sampling_area, sites.split))
+    d["split"] = d.sampling_area.map(area)
+    m = d[(d.site_type == "Meadow") & (d.split == split)].reset_index(drop=True)
+    chm = chm_at(m.domain.to_numpy(), m.x_utm.to_numpy(), m.y_utm.to_numpy())
+    dry = dryland_at(m.domain.to_numpy(), m.x_utm.to_numpy(), m.y_utm.to_numpy())
+    F = U.run(m[rc].to_numpy(float), m.domain.to_numpy(), chm, dry)
+    m = pd.concat([m[["site_number", "domain"]], F, pd.Series(dry, name="dry_stratum"),
+                   pd.Series(chm, name="chm")], axis=1)
+    m["herb"] = np.where(~m.dry_stratum & (m.chm < HERB_M), m.gv, np.nan)
+    P = m.groupby(["site_number", "domain"]).agg(gv=("gv", "mean"), herb=("herb", "mean"),
+                                                dryland=("dryland", "mean"), npv=("npv", "mean"),
+                                                soil=("soil", "mean")).reset_index()
+    P = P.merge(plot_truth().rename(columns=lambda c: c if c == "site_number" else "t_" + c), on="site_number")
+    logger.info("plots (%s): %d plots, %d pixels", split, len(P), len(m))
+    H = P[P.t_woody <= 0.10]
+    log.addstats("1", "plots_herb", stats(H.herb, H.t_herb))
+    for dom, g in H.groupby("domain"):
+        log.addstats("1", "plots_herb", stats(g.herb, g.t_herb), dom)
+    hi, none = P[P.t_dryland > 0.20], P[P.t_dryland == 0]
+    log.add("2", "plots_detect_gt20_pred_gt010", (hi.dryland > 0.10).mean() if len(hi) else np.nan, n=len(hi))
+    log.add("2", "plots_none_mean_pred", none.dryland.mean(), n=len(none))
+    log.add("2", "plots_none_share_pred_gt010", (none.dryland > 0.10).mean(), n=len(none))
+    log.add("2", "plots_gt20_bias", (hi.dryland - hi.t_dryland).mean() if len(hi) else np.nan, n=len(hi))
+    log.addstats("guard", "plots_npv", stats(P.npv, P.t_npv))
+    return P
+
+
+def score_cells(U, wl, a, log: Log, split: str):
+    cols = [f"rfl1_band_{i + 1}" for i in range(len(wl))]
+    sp = pd.read_parquet(DR / "drone_aop_spectra_2025.parquet")
+    sp = sp[sp.kind == "cell"]
+    c = pd.read_csv(DR / "drone_cells_2025.csv")
+    c = c[c.n_points.eq(25)]
+    c = c[c.stratum.eq("random")] if split == "locked" else c[~c.stratum.isin(["random", "dryland_chm"])]
+    sp = sp[sp.key.isin(c.cell_id)].reset_index(drop=True)
+    chm = chm_at(sp.domain.to_numpy(), sp.x.to_numpy(), sp.y.to_numpy())
+    dry = dryland_at(sp.domain.to_numpy(), sp.x.to_numpy(), sp.y.to_numpy())
+    F = U.run(sp[cols].to_numpy(float), sp.domain.to_numpy(), chm, dry)
+    F["key"], F["domain"] = sp.key, sp.domain
+    G = F.groupby(["key", "domain"])[["gv", "dryland", "npv", "soil"]].mean().reset_index()
+    G = G.merge(c, left_on="key", right_on="cell_id", suffixes=("", "_c"))
+    sl = (G.drone_gv_sunlit + G.drone_dryland_shrub_sunlit + G.drone_npv_sunlit + G.drone_soil_sunlit
+          + G.drone_rock_sunlit)
+    nd = G.stratum.ne("dryland_chm") & ~G.stratum.str.startswith("dryland")
+    log.addstats("1", "cells_gv", stats((G.gv + G.dryland)[nd], (G.drone_gv_sunlit / sl)[nd]))
+    log.addstats("guard", "cells_npv", stats(G.npv[nd], (G.drone_npv_sunlit / sl)[nd]))
+    log.addstats("guard", "cells_soil", stats(G.soil[nd], ((G.drone_soil_sunlit + G.drone_rock_sunlit) / sl)[nd]))
+    dc = G[G.stratum.str.startswith("dryland")]
+    if len(dc):
+        log.addstats("2", "cells_dryland", stats(dc.dryland, dc.drone_dryland_shrub_sunlit / sl[dc.index]))
+    logger.info("drone cells (%s): %d", split, len(G))
+
+
+def score_crowns(U, wl, a, log: Log, split: str):
+    cols = [f"rfl1_band_{i + 1}" for i in range(len(wl))]
+    d = pd.read_parquet(BM / "dead_crown_pixels_2025.parquet")
+    d = d[d.usable_crown & d.split.eq(split) & d.species.ne("POTR")].reset_index(drop=True)
+    chm = chm_at(d.domain.to_numpy(), d.x_utm.to_numpy(), d.y_utm.to_numpy())
+    F = U.run(d[cols].to_numpy(float), d.domain.to_numpy(), np.maximum(chm, CANOPY_M),
+              np.zeros(len(d), bool))
+    d = pd.concat([d[["domain", "site", "crown_fid", "species", "cover"]], F], axis=1)
+    cw = d.groupby(["domain", "site", "crown_fid", "species"]).apply(
+        lambda g: np.average(g.npv, weights=g.cover), include_groups=False).rename("dead").reset_index()
+    log.add("3", "crowns_recall_dead_ge03", (cw.dead >= 0.3).mean(), n=len(cw))
+    log.add("3", "crowns_mean_dead", cw.dead.mean(), n=len(cw))
+    for sp, g in cw.groupby("species"):
+        log.add("3", "crowns_recall_dead_ge03", (g.dead >= 0.3).mean(), f"species:{sp}", len(g))
+    for dom, g in cw.groupby("domain"):
+        log.add("3", "crowns_recall_dead_ge03", (g.dead >= 0.3).mean(), dom, len(g))
+    # live tree crowns
+    rc = [f"rfl_band_{i + 1}" for i in range(len(wl))]
+    t = pd.read_csv(SITE_SPECTRA, usecols=["site_number", "domain", "sampling_area", "site_type", "x_utm",
+                                           "y_utm"] + rc)
+    sites = pd.read_csv(REF / "benchmark_site_split.csv")
+    t = t[(t.site_type == "Tree") & t.sampling_area.map(dict(zip(sites.sampling_area, sites.split))).eq(split)]
+    t = t.reset_index(drop=True)
+    chm = chm_at(t.domain.to_numpy(), t.x_utm.to_numpy(), t.y_utm.to_numpy())
+    F = U.run(t[rc].to_numpy(float), t.domain.to_numpy(), chm, np.zeros(len(t), bool))
+    t = pd.concat([t[["site_number", "domain"]], F, pd.Series(chm, name="chm")], axis=1)
+    t = t[t.chm >= CANOPY_M]
+    lc = t.groupby("site_number").npv.mean()
+    log.add("3", "live_crowns_mean_dead", lc.mean(), n=len(lc))
+    log.add("3", "live_pixels_share_dead_gt03", (t.npv > 0.3).mean(), n=len(t))
+    logger.info("crowns (%s): %d dead (conifer, usable), %d live crowns", split, len(cw), len(lc))
+
+
+def score_stable(log: Log, wl, a, split: str):
+    S = pd.read_parquet(BM / "stable_ground_CRBU.parquet")
+    S = S[S.split.eq("test" if split == "locked" else "dev")].reset_index(drop=True)
+    nb = len(wl)
+    g = pd.read_csv(EM / "endmember_gain_CRBU_2018.csv").sort_values("band_number").gain.to_numpy(float)
+    if len(g) != nb:
+        raise SystemExit(f"gain has {len(g)} bands, expected {nb}")
+    X25 = S[[f"s25_{i + 1}" for i in range(nb)]].to_numpy(float, copy=True)
+    X18 = S[[f"s18_{i + 1}" for i in range(nb)]].to_numpy(float, copy=True) / g
+    dom = np.full(len(S), "CRBU")
+    chm = np.where(S.kind.eq("conifer"), 10.0, 0.0)
+    dry = np.zeros(len(S), bool)
+    U25 = Unmixer(pd.read_csv(a.library, low_memory=False), wl)
+    U18 = Unmixer(pd.read_csv(a.library_2018, low_memory=False), wl)
+    F25, F18 = U25.run(X25, dom, chm, dry), U18.run(X18, dom, chm, dry)
+    for kind in ("bare", "conifer"):
+        k = S.kind.eq(kind).to_numpy()
+        for c in ("gv", "npv", "soil"):
+            dlt = (F18[c] - F25[c])[k].dropna()
+            log.add("4", f"stable_{kind}_{c}_median_delta", dlt.median(), "CRBU", len(dlt))
+            log.add("4", f"stable_{kind}_{c}_mean_delta", dlt.mean(), "CRBU", len(dlt))
+            log.add("4", f"stable_{kind}_{c}_p95_abs_delta", dlt.abs().quantile(0.95), "CRBU", len(dlt))
+    logger.info("stable ground (%s): %s", split, S.kind.value_counts().to_dict())
+
+
+def score_svd(log: Log, wl, a, lib: pd.DataFrame):
+    """Provisional SVD (library-median EMs) on the dev drone substrate pixels."""
+    bc = [f"b{i + 1:03d}" for i in range(len(wl))]
+    cols = [f"rfl1_band_{i + 1}" for i in range(len(wl))]
+    med = lambda subs: np.median(lib[lib.subclass.isin(subs)][bc].to_numpy(float), axis=0)  # noqa: E731
+    E = np.array([med(["soil_open", "soil_bare"]), med(["herb"]), med(["water"])])
+    X = pd.read_parquet(DR / "drone_substrate_spectra_2025.parquet")[cols].to_numpy(float)
+    mask = band_mask(wl, LIB_RANGE) & np.isfinite(E).all(0) & np.isfinite(X).all(0)
+    w = 10.0
+    A = np.vstack([E[:, mask].T, np.full((1, 3), w)])
+    B = np.hstack([X[:, mask], np.full((len(X), 1), w)])
+    F = np.linalg.lstsq(A, B.T, rcond=None)[0].T
+    rms = np.sqrt(((X[:, mask] - F @ E[:, mask]) ** 2).mean(1))
+    log.add("5", "svd_provisional_misfit_median", np.median(rms), n=len(rms))
+    log.add("5", "svd_provisional_share_misfit_lt003", (rms < 0.03).mean(), n=len(rms))
+    log.add("5", "svd_provisional_share_out_of_range", ((F < -0.05) | (F > 1.05)).any(1).mean(), n=len(F))
+
+
+def score_taskc(U, wl, log: Log):
+    cols = [f"rfl1_band_{i + 1}" for i in range(len(wl))]
+    sp = pd.read_parquet(DR / "drone_substrate_spectra_2025.parquet")
+    c = pd.read_csv(DR / "drone_substrate_2025.csv")
+    c = c[c.n_points == 16]
+    sl = 1 - c.drone_shadow - c.drone_other
+    c = c.assign(t_npv=(c.drone_litter + c.drone_wood) / sl, t_soil=(c.drone_soil + c.drone_rock + c.drone_lichen) / sl,
+                 soil_s=c.drone_soil / sl, rock_s=c.drone_rock / sl)
+    c = c.merge(sp[["key"] + cols], left_on="sub_id", right_on="key").reset_index(drop=True)
+    chm = chm_at(c.domain.to_numpy(), c.x.to_numpy(), c.y.to_numpy())
+    dry = dryland_at(c.domain.to_numpy(), c.x.to_numpy(), c.y.to_numpy())
+    F = U.run(c[cols].to_numpy(float), c.domain.to_numpy(), chm, dry)
+    c = pd.concat([c.drop(columns=cols), F], axis=1)
+    s = c[~c.stratum.str.startswith("cand")]
+    log.addstats("guard", "taskc_npv", stats(s.npv, s.t_npv))
+    pure = np.select([c.t_npv >= 0.8, c.soil_s >= 0.8, c.rock_s >= 0.8], ["npv", "soil", "rock"], "")
+    for k, col in (("npv", "npv"), ("soil", "soil"), ("rock", "soil")):
+        m = pure == k
+        log.add("guard", f"pure_{k}_own_class_share", c[col][m].mean(), n=int(m.sum()))
+
+
+# ---------------------------------------------------------------- main
+
+def thresholds() -> pd.DataFrame:
+    f = REF / "scorecard_thresholds.csv"
+    return pd.read_csv(f) if f.exists() else pd.DataFrame(columns=["metric", "domain", "target", "minimum",
+                                                                   "direction", "frozen"])
+
+
+def judge(row, T: pd.DataFrame):
+    t = T[(T.metric == row.metric) & (T.domain.fillna("all") == row.domain)]
+    if t.empty or row.value is None or pd.isna(row.value):
+        return pd.Series([np.nan, np.nan, ""])
+    t = t.iloc[0]
+    v = abs(row.value) if t.direction == "abs_le" else row.value
+    ok = (v <= t.minimum) if t.direction in ("le", "abs_le") else \
+        (t.minimum[0] <= v <= t.minimum[1]) if isinstance(t.minimum, tuple) else (v >= t.minimum)
+    return pd.Series([t.target, t.minimum, "pass" if ok else "FAIL"])
+
+
+def run(a: argparse.Namespace) -> int:
+    T = thresholds()
+    if a.sets == "locked" and (T.empty or not T.frozen.astype(bool).all()):
+        raise SystemExit("locked sets are scored only after scorecard_thresholds.csv is frozen")
+    wl = pd.read_csv(EM / "endmember_spectra_2025_wavelengths.csv").wavelength_nm.to_numpy()
+    lib = pd.read_csv(a.library, low_memory=False)
+    U = Unmixer(lib, wl)
+    log = Log(a)
+    split = "test" if a.sets == "locked" else "dev"
+    t0 = time.time()
+    score_plots(U, wl, a, log, split)
+    score_cells(U, wl, a, log, "locked" if a.sets == "locked" else "dev")
+    score_crowns(U, wl, a, log, split)
+    score_stable(log, wl, a, a.sets)
+    if a.sets == "dev":
+        score_svd(log, wl, a, lib)
+        score_taskc(U, wl, log)
+    R = pd.DataFrame(log.rows)
+    R[["target", "minimum", "pass"]] = R.apply(judge, axis=1, T=T)
+    commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+    dirty = subprocess.run(["git", "status", "--porcelain", "code/python"], capture_output=True, text=True).stdout
+    R.insert(0, "time", time.strftime("%Y-%m-%dT%H:%M"))
+    R.insert(1, "commit", commit + ("+dirty" if dirty.strip() else ""))
+    R.insert(2, "library", f"{a.library.name}:{hashlib.md5(a.library.read_bytes()).hexdigest()[:8]}")
+    R.insert(3, "set", a.sets)
+    R.insert(4, "label", a.label)
+    f = REF / "unmix_scorecard_log.csv"
+    R.to_csv(f, mode="a", header=not f.exists(), index=False)
+    pd.set_option("display.width", 200)
+    logger.info("scorecard (%s, %.1f min) -> %s\n%s", a.sets, (time.time() - t0) / 60, f,
+                R[["objective", "metric", "domain", "n", "value", "target", "minimum", "pass"]].to_string(index=False))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--library", type=Path, default=EM / "endmember_library_2025.csv")
+    p.add_argument("--library-2018", type=Path, default=EM / "endmember_library_2018.csv")
+    p.add_argument("--sets", choices=["dev", "locked"], default="dev")
+    p.add_argument("--label", default="", help="Free text for the log (what changed).")
+    p.add_argument("--log-level", default="INFO")
+    return p
+
+
+def main() -> int:
+    a = build_parser().parse_args()
+    logging.basicConfig(level=a.log_level, format="%(asctime)s  %(levelname)-7s  %(message)s", datefmt="%H:%M:%S")
+    return run(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

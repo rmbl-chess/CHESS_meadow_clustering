@@ -168,6 +168,49 @@ def points(a) -> int:
 OFFSETS = [(dy, dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1)]   # rows down, cols right
 
 
+def sync(a) -> int:
+    """Bring the link points and target-year spectra in line with the current base-year
+    review: drop points no longer review_keep (e.g. superseded crown candidates), and
+    extract + append new ones (e.g. refresh_crown_candidates.py). `extract` alone would
+    skip them, since its parts are keyed by block. Then rerun `link`."""
+    P = paths(a)
+    m = base_candidates(a)
+    pts, raw = pd.read_parquet(P["points"]), pd.read_parquet(P["raw"])
+    gone = ~pts.point_id.isin(m.point_id)
+    pts = pts[~gone]
+    raw = raw[raw.point_id.isin(pts.point_id)]
+    new = m[~m.point_id.isin(pts.point_id)].copy()
+    logger.info("sync: %d points no longer kept in %d (%s) dropped; %d new (%s)", int(gone.sum()),
+                a.base_year, pd.read_parquet(P["points"])[gone].subclass.value_counts().to_dict(),
+                len(new), new.subclass.value_counts().to_dict())
+    if len(new):
+        lib = pd.read_csv(a.dir / f"endmember_library_{a.base_year}.csv", usecols=["domain", "point_id"])
+        lib_ids = set(pd.to_numeric(lib[lib.domain == a.domain].point_id, errors="coerce").dropna()
+                      .astype(int))
+        new["in_base_library"] = new.point_id.isin(lib_ids)
+        s = pd.read_parquet(a.dir / f"endmember_spectra_{a.domain}_{a.base_year}.parquet")
+        cols = [c for c in s.columns if c.startswith("rfl1_band_")]
+        s = s.set_index("point_id").loc[new.point_id, cols].astype(np.float32)
+        s.columns = [c.replace("rfl1_", "base_") for c in cols]
+        newp = pd.concat([new[["point_id", "class", "subclass", *META, "x_utm", "y_utm", "bx", "by",
+                               "sa3_mean", "ndvi1", "in_base_library"]].reset_index(drop=True),
+                          s.reset_index(drop=True)], axis=1)
+        tmp = argparse.Namespace(**vars(a))
+        tmp.dir = P["points"].parent / f"{P['points'].stem}_sync"
+        tmp.dir.mkdir(exist_ok=True)
+        for f in tmp.dir.glob("*_win/*.parquet"):      # a fresh extract for this set
+            f.unlink()
+        newp.to_parquet(paths(tmp)["points"], index=False)
+        if extract(tmp) != 0:
+            return 1
+        raw = pd.concat([raw, pd.read_parquet(paths(tmp)["raw"])], ignore_index=True)
+        pts = pd.concat([pts, newp], ignore_index=True)
+    pts.to_parquet(P["points"], index=False)
+    raw.to_parquet(P["raw"], index=False)
+    logger.info("sync: %d points, %d with target-year spectra; now rerun link", len(pts), len(raw))
+    return 0
+
+
 def read_windows(da, g: pd.DataFrame, base: np.ndarray, wls: np.ndarray, shift) -> pd.DataFrame:
     """One bounding-box read for a block's points: centre pixel, 3x3 mean, and per-offset angles."""
     dy, dx = shift
@@ -575,7 +618,7 @@ def pool(a) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("cmd", choices=["points", "extract", "gain", "link", "dryland-points", "dryland-extract",
+    p.add_argument("cmd", choices=["points", "extract", "sync", "gain", "link", "dryland-points", "dryland-extract",
                                        "dryland", "pool"])
     p.add_argument("--year", type=int, default=2018)
     p.add_argument("--base-year", type=int, default=2025)
@@ -611,7 +654,7 @@ def main() -> int:
     a = build_parser().parse_args()
     logging.basicConfig(level=a.log_level,
                         format="%(asctime)s  %(levelname)-7s  %(message)s", datefmt="%H:%M:%S")
-    return {"points": points, "extract": extract, "link": link, "dryland": dryland,
+    return {"points": points, "extract": extract, "sync": sync, "link": link, "dryland": dryland,
             "pool": pool, "gain": gain, "dryland-points": dryland_points,
             "dryland-extract": dryland_extract}[a.cmd](a)
 

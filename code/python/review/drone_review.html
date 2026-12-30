@@ -43,7 +43,7 @@
 <header>
   <h1>Drone labelling</h1>
   <div class="tabs" id="tabs">
-    <button data-m="cell-pri">★ Priority</button><button data-m="cell">A · Cells</button><button data-m="pixel">B · Pixels</button><button data-m="sub">C · Substrate</button><button data-m="cell-qa">QA cells</button><button data-m="pixel-qa">QA pixels</button><button data-m="sub-qa">QA substrate</button>
+    <button data-m="dry">D · Dryland</button><button data-m="cell-pri">★ Priority</button><button data-m="cell">A · Cells</button><button data-m="pixel">B · Pixels</button><button data-m="sub">C · Substrate</button><button data-m="cell-qa">QA cells</button><button data-m="pixel-qa">QA pixels</button><button data-m="sub-qa">QA substrate</button><button data-m="dry-qa">QA dryland</button>
   </div>
   <label>Reviewer <input type="text" id="reviewer" placeholder="initials"></label>
   <button class="btn" id="export">Export CSV</button>
@@ -80,24 +80,36 @@
                   rock_outcrop:"rock outcrop", litter:"litter / dead herbaceous", wood:"wood (stems, logs, bark)",
                   lichen:"lichen / moss", mixed:"mixed (no single material ≥ ~80%)", reject:"reject (misregistered, veg, unclear)" };
   const grid = o => { const g = []; for (const dy of [...o].reverse()) for (const dx of o) g.push([dx, dy]); return g; };
-  const PTSET = { cell: grid(D.point_offsets), sub: grid(D.sub_offsets || []) };
+  const PTSET = { cell: grid(D.point_offsets), sub: grid(D.sub_offsets || []), dry: grid(D.point_offsets) };
   const PTS_C = PTSET.cell;
-  const BOX = { cell: 1.5, sub: 0.5 };                 // half-width (m) of the labelled square
-  const LOUPE = { cell: 0.6, sub: 0.3 };               // loupe half-width (m)
+  const BOX = { cell: 1.5, sub: 0.5, dry: 1.5 };                 // half-width (m) of the labelled square
+  const LOUPE = { cell: 0.6, sub: 0.3, dry: 0.6 };               // loupe half-width (m)
   const PX = D.chip_px / (2 * D.chip_half);           // chip px per metre
   const store = JSON.parse(localStorage.getItem(KEY) || '{"labels":{},"reviewer":""}');
   const save = () => localStorage.setItem(KEY, JSON.stringify(store));
-  let mode = "cell-pri", idx = 0, pt = 0, layer = "rgb";
+  let NOTICE = "";
+  // Task D labels belong to one sample (D.dry_version); clear them, and only them, after a resample
+  if (D.dry_version && store.dry_version !== D.dry_version) {
+    const had = Object.values(store.labels).some(p => p.dry && Object.keys(p.dry).length);
+    for (const p of Object.values(store.labels)) delete p.dry;
+    store.dry_version = D.dry_version; save();
+    if (had) NOTICE = "Task D was resampled: earlier D · Dryland labels were cleared (Tasks A–C kept).";
+  }
+  let mode = "dry", idx = 0, pt = 0, layer = "rgb";
   // locked-test cells first (docs/unmixing_plan.md, "Metrics, thresholds and benchmarks")
   const PRIORITY = ["random", "dryland_chm"];
 
   const items = () => {
     const qa = mode.endsWith("-qa");
-    const arr = { cell: D.cells, pixel: D.pixels, sub: D.subs || [] }[taskOf()];
+    const arr = { cell: D.cells, pixel: D.pixels, sub: D.subs || [], dry: D.drys || [] }[taskOf()];
     if (mode === "cell-pri") return PRIORITY.flatMap(st => arr.filter(r => r.stratum === st));
+    if (taskOf() === "dry") {             // fixed shuffled order: no stratum cue while labelling
+      const h = id => [...id].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 1000003, 7);
+      return (qa ? arr.filter(r => r.qa) : arr).slice().sort((x, y) => h(x.dry_id) - h(y.dry_id));
+    }
     return qa ? arr.filter(r => r.qa) : arr;
   };
-  const idOf = r => r.cell_id || r.pixel_id || r.sub_id;
+  const idOf = r => r.cell_id || r.pixel_id || r.sub_id || r.dry_id;
   const passOf = () => mode.endsWith("-qa") ? "qa" : "main";
   const taskOf = () => mode.split("-")[0];
   const isPts = () => taskOf() !== "pixel";
@@ -109,14 +121,14 @@
     if (taskOf() === "pixel") return b.label ? "done" : "todo";
     const n = Object.keys(b.points).length; return n >= PTS_().length ? "done" : n ? "part" : "todo";
   };
-  const labelSet = () => ({ cell: D.cell_labels, pixel: D.pixel_labels, sub: D.sub_labels })[taskOf()];
+  const labelSet = () => ({ cell: D.cell_labels, pixel: D.pixel_labels, sub: D.sub_labels, dry: D.cell_labels })[taskOf()];
 
   function renderTabs() { document.querySelectorAll("#tabs button").forEach(b => b.classList.toggle("on", b.dataset.m === mode)); }
   function renderList() {
     const L = document.getElementById("list"); L.innerHTML = "";
     items().forEach((r, i) => {
       const d = document.createElement("div"); if (i === idx) d.className = "cur";
-      d.innerHTML = `<span class="${status(r)}">${idOf(r)} · ${r.site}</span><span class="st">${r.stratum || ("vis q" + r.vis_q)}</span>`;
+      d.innerHTML = `<span class="${status(r)}">${idOf(r)} · ${r.site}</span><span class="st">${taskOf() === "dry" ? r.split : (r.stratum || ("vis q" + r.vis_q))}</span>`;
       d.onclick = () => { idx = i; pt = firstOpen(); render(); };
       L.appendChild(d);
     });
@@ -143,7 +155,7 @@
     if (isPts()) {
       const t = taskOf(), [a0] = toPx(-BOX[t], 0), [a1] = toPx(BOX[t], 0);
       s += `<rect x="${a0}" y="${a0}" width="${a1 - a0}" height="${a1 - a0}" fill="none" stroke="${t === "sub" ? "#f0f" : "#fff"}" stroke-width="2" opacity=".85"/>`;
-      if (t === "cell") for (const g of [-0.5, 0.5]) { const [gx] = toPx(g, 0); s += line(gx, a0, gx, a1, "#fff", 1, .35) + line(a0, gx, a1, gx, "#fff", 1, .35); }
+      if (t !== "sub") for (const g of [-0.5, 0.5]) { const [gx] = toPx(g, 0); s += line(gx, a0, gx, a1, "#fff", 1, .35) + line(a0, gx, a1, gx, "#fff", 1, .35); }
       else { const [c0] = toPx(-1.5, 0), [c1] = toPx(1.5, 0);
         s += `<rect x="${c0}" y="${c0}" width="${c1 - c0}" height="${c1 - c0}" fill="none" stroke="#fff" stroke-width="1" stroke-dasharray="6 6" opacity=".5"/>`; }
       const rr = t === "sub" ? 0.6 : 1;                  // smaller markers on the denser 1 m grid
@@ -185,10 +197,12 @@
     const r = items()[idx]; const T = document.getElementById("info"); T.innerHTML = "";
     if (!r) return;
     const f = (v, d = 2) => v == null ? "–" : (typeof v === "number" ? v.toFixed(d) : v);
-    const rows = [["id", idOf(r)], ["site", `${r.site} (${r.domain})`], ["stratum", r.stratum || `brightness quintile ${r.vis_q}`],
+    const rows = [["id", idOf(r)], ["site", `${r.site} (${r.domain})`],
+                  ["stratum", taskOf() === "dry" ? "(hidden while labelling)" : (r.stratum || `brightness quintile ${r.vis_q}`)],
                   ["x, y (EPSG:32613)", `<a href="#" id="copyxy">${r.x}, ${r.y}</a>`]];
     if (r.site_number != null) rows.push(["field plot", `${r.site_number}: GV ${f(r.field_gv,0)} · NPV ${f(r.field_npv,0)} · soil ${f(r.field_soil,0)} · rock ${f(r.field_rock,0)} · dryland ${f(r.field_dryland_shrub,0)} %`]);
     if (taskOf() === "cell") rows.push(["drone prescreen", `green ${f(r.green3)} · shadow ${f(r.shadow3)} · shrub cover (CHM) ${f(r.shrub3)} · AOP NDVI ${f(r.ndvi3)}`]);
+    else if (taskOf() === "dry") rows.push(["prescreen", `AOP NDVI ${f(r.ndvi3)} · drone green ${f(r.green3)} · shadow ${f(r.shadow3)} · split ${r.split}`]);
     else if (taskOf() === "sub") {
       rows.push(["prescreen", `AOP NDVI ${f(r.ndvi)} · CAI ${f(r.cai,3)} · drone green ${f(r.green1)} · shadow ${f(r.shadow1)}`]);
       if (r.point_id != null) rows.push(["library candidate", `${r.subclass} ${r.domain}_${r.point_id}`]);
@@ -210,6 +224,7 @@
     document.getElementById("progress").textContent = `${d} / ${it.length} done (${mode})`;
     document.getElementById("viewhint").textContent = {
       cell: `Point ${pt + 1} / ${PTS_().length}. White box = 3×3 m cell (faint lines = AOP 1 m pixels). Label what is under the point centre.`,
+      dry: `Point ${pt + 1} / ${PTS_().length}. White box = 3×3 m cell. Dryland shrub = live sage / rabbitbrush / bitterbrush canopy under the point (its dead stems = NPV); low shrubs count even if the CHM shows nothing.`,
       sub: `Point ${pt + 1} / ${PTS_().length}. Magenta box = the 1 m AOP pixel; dashed = 3×3 m. Label what is under the point centre (top material, as the sensor sees it).`,
       pixel: "Magenta box = the 1 m AOP pixel; dashed = 3×3 m. Label the material filling the magenta box." }[taskOf()];
     document.getElementById("help").innerHTML = (isPts()
@@ -221,13 +236,17 @@
     const done = (pass, list) => list.filter(r => {
       const b = (store.labels[pass] || {}).cell?.[r.cell_id]; return b && Object.keys(b.points).length >= PTS_C.length; }).length;
     const pri = D.cells.filter(r => PRIORITY.includes(r.stratum));
+    const dry = D.drys || [], dryQa = dry.filter(r => r.qa);
+    const doneT = (pass, task, list, key) => list.filter(r => {
+      const b = (store.labels[pass] || {})[task]?.[r[key]]; return b && Object.keys(b.points).length >= PTS_C.length; }).length;
     const mm = D.cells.filter(r => r.stratum === "mixed_meadow"), qa = D.cells.filter(r => r.qa);
     const qaPairs = qa.filter(r => done("main", [r]) && done("qa", [r])).length;
     const item = (n, t, d, tot, note) => `<b>${n}. ${t}</b> ${d} / ${tot}${note ? ` <span style="opacity:.75">(${note})</span>` : ""}`;
-    document.getElementById("todo").innerHTML = "<b>To do while the extractions run:</b> &nbsp; " + [
-      item(1, "★ Priority cells", done("main", pri), pri.length, "25 random + 10 dryland canopy-height cells: locked test sets, label as usual"),
-      item(2, "Mixed-meadow cells", done("main", mm), mm.length, "A · Cells tab; also completes 4 QA pairs"),
-      item(3, "QA cells", done("qa", qa), qa.length, `blind repeats in the QA cells tab, best on another day; ${qaPairs} complete pairs`),
+    document.getElementById("todo").innerHTML = (NOTICE ? `<b style="color:#b00">${NOTICE}</b><br>` : "") + "<b>To do:</b> &nbsp; " + [
+      item(1, "D · Dryland cells", doneT("main", "dry", dry, "dry_id"), dry.length,
+           "dryland-shrub benchmark; half are locked test cells, label as usual"),
+      item(2, "QA dryland", doneT("qa", "dry", dryQa, "dry_id"), dryQa.length, "blind repeats, another day"),
+      item(3, "Task A (done)", done("main", pri) + done("main", mm), pri.length + mm.length, `QA cells ${done("qa", qa)} / ${qa.length}; ${qaPairs} pairs`),
     ].join(" &nbsp;·&nbsp; ") + " &nbsp;·&nbsp; Export CSV when done.";
   }
   function render() { renderTodo(); renderTabs(); renderKeys(); renderStage(); renderInfo(); renderProgress(); renderList(); }
