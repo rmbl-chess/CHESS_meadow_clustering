@@ -1,0 +1,19 @@
+site,domain,sampling_area,split,meadow_plots_2025,dead_crowns_usable
+AlmontNorth,ALMO,Almont Triangle North,test,20,37
+AlmontSouth,ALMO,Almont Triangle South,dev,25,33
+CarbonCreek,CRBU,Carbon Creek,test,20,5
+GothicTownsiteDryMeadow,CRBU,Gothic Townsite Dry Meadow,test,20,7
+NorthPoleBasin,CRBU,North Pole Basin,test,20,9
+OneMileUpper,ALMO,One Mile Upper,test,20,4
+ParadiseBasin,CRBU,Paradise Basin,dev,20,0
+RockyBrook,UPTA,Rocky Brook,test,20,13
+SchofieldPark,CRBU,Schofield Park,dev,20,3
+SlideRockRoad,CRBU,Slide Rock Road,dev,20,3
+Snodgrass,CRBU,Snodgrass,test,20,6
+SouthBaldy,CRBU,South Baldy,dev,14,8
+SpringCreek,ALMO,Spring Creek,dev,20,5
+TaylorRiverRoadLower,UPTA,Taylor River Road Lower,dev,15,3
+TaylorRiverRoadUpper,UPTA,Taylor River Road Upper,dev,15,3
+Trail403,CRBU,Trail 403,dev,20,7
+TrailCreek,UPTA,Trail Creek,dev,20,6
+UpperUpper,CRBU,Upper Upper,dev,20,8

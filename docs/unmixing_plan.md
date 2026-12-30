@@ -46,11 +46,132 @@ alongside the `pca` / `indices` / `uncertainty` / `qa` products
 | 4c. Bundles | `code/python/build_endmember_library.py`: VIPER EAR / MASA / CoB per domain × subclass, greedy coverage selection | local | `endmember_library_<Y>.csv` |
 | 4d. Linked year | `code/python/link_endmember_library.py`: 2025 kept candidates re-read in another year (2018 CRBU); consistent pairs → that year's pool; pooling test | Hub for `extract`, local otherwise | `endmember_review_2018.parquet`, `endmember_library_2018.csv`, `endmember_pooling_2018.csv` |
 | 5. Unmix | add an `unmix` product to `generate_aop_products.py` (cube read per tile) | Hub | `fractions_v1`, `unmix_rmse` |
+| 5b. SMR | standardized SVD model (published and local EMs) + residual PCA, from the same tile reads as 5 | Hub | `svd_fractions_v1` (S, V, D, RMS), `svd_residual_pca_v1`, EMs + projection matrix |
 | 6. Validate | (a) unmix the 25 proximal plot spectra vs their field cover (no geolocation or atmosphere error); (b) unmix AOP at the same sites; (c) 2025 meadow plot cover (`Non-vegetated dirt` / `rock` / `NPV`), 2018 Bare / Litter, year-effect bare points; synthetic mixtures | local | validation report |
 
-## Status and to-do (updated 2026-12-29)
+## Objectives and re-plan (2026-12-30)
 
-This list is the current one; the "Next" notes in the dated sections below are history.
+This section is the current plan; the "Next" notes in the dated sections below are history.
+
+**Science objectives (user):**
+1. Grass/forb (herbaceous) green fraction, all three domains, 2025.
+2. Dryland-shrub fraction, all domains, 2025.
+3. Dead-canopy fraction, all domains, 2025.
+4. 2018 → 2025 change in 1–3, CRBU.
+5. Spectral Mixture Residual (SMR) inputs: a standardized substrate / vegetation / dark (SVD) model and its residual, for downstream analyses (Sousa et al. 2022; Small & Sousa 2024, *Remote Sens.* 16, 3768; Rogers et al. 2024, *JGR Biogeosciences* e2024JG008217). Added 2026-12-30.
+
+**Where each stands (2026-12-30):**
+
+| Objective | Needs | Status | Evidence | Main gap |
+|---|---|---|---|---|
+| 1 Grass/forb | GV split by structure: GV in pixels with CHM < ~0.5 m, outside the dryland stratum | Library ready; split not defined (herb / shrub / tree GV sub-bundles are not separable spectrally) | Held-out plot cells: GV bias −0.02, r 0.83 | Define the split; validate vs the 349 meadow plots' grass + forb cover |
+| 2 Dryland shrub | Forced dryland EM inside a dryland stratum | 17-crown median; stratum from the classifier maps (on hold) | Throwaway MESMA: leaf share ~0.72; stratum catches 19/25 heavy-sage plots, includes 60/273 with none | Drone-derived EM; stratum independent of the classifier; 10 `dryland_chm` cells unlabelled |
+| 3 Dead canopy | NPV share within the canopy stratum (CHM ≥ 2 m) | Snag members are `stratum = canopy` (2026-12-30) | None: all NPV tests so far are ground | Validate vs the 392 mapped standing-dead crowns (18 sites); shade / crown geometry |
+| 4 Change, CRBU | Same scale (2018 ÷ gain), same strata both years; stable ground shows no change | Linked 2018 library, gain, 2018 dryland row | Gain fixes the tilt on minerals | No 2018 maps; stability test not run; no 2018 CHM (2025 canopy mask used for both years misses trees that fell before 2025); year conditions confound herbaceous change |
+| 5 SMR | Fixed SVD EMs for all domains and both years; unit-sum least squares (signed, linear) | Not started | Test on Task C with library-median S/V/D: misfit median 0.023, 9% of pixels outside [0, 1]; adding NPV (S–N ρ 0.97) → 40% outside. NPV reads as S + D and its signal stays in the residual | Everything; see "SMR track" |
+
+**Re-plan, in order:**
+0. **Scorecard and benchmarks** (see "Metrics, thresholds and benchmarks"): label the locked drone cells, split the dead crowns, build `unmix_scorecard.py`, baseline run, freeze thresholds. Every later step reports against it.
+1. **Output definitions** (Claude, with user sign-off): herbaceous GV; dryland-shrub GV (in stratum); tree / shrub GV; dead canopy (in canopy stratum); ground NPV and soil (secondary, flagged); shade and RMSE. Plus the SMR outputs (below).
+2. **Local prototype** on the drone footprints and a few CRBU tiles, 2025 and 2018 (÷ gain): bundle unmixing and the SVD model from the same reads. Look at the maps before the Hub run.
+3. **Validation per objective:** grass/forb vs the 349 meadow plots; dead canopy vs the 392 mapped crowns (per-pixel dead share vs predicted); dryland vs the 20 labelled dryland cells (label the 10 `dryland_chm` cells too). Label the 25 `random` drone cells for unbiased map-wide accuracy.
+4. **2018 ↔ 2025 stability** on stable ground (rock, conifer interiors, roads) for both the bundle fractions and the SMR residual, before reading change. SVD V-fraction change is the standardized cross-check on herbaceous change.
+5. **Dryland stratum:** classifier maps (lift the hold for this) or a structure / drone-based stratum.
+6. **Hub run** (stage 5 `unmix` + SMR products), then stage 6 validation and the change analysis.
+
+**SMR track (objective 5; user decisions 2026-12-30):**
+- **Endmembers: both sets**, each fixed across all domains and both years:
+  - *Published:* Sousa et al. (2022) NEON-derived S, V, D, resampled to the exact 2025 band centres (`neon_aop_2025_wavelengths.csv`). Comparability with the literature.
+  - *Local:* apexes of a PC projection of the three 2025 mosaics (multi-pixel means at the S, V, D apexes); our curated pools and drone pure pixels check where the apexes sit.
+  - Sensitivity as in Small & Sousa (2024): permutations of peripheral EMs; report fraction correlations. No NPV EM (collinear with S).
+- **Inversion:** unit-sum constrained least squares, fractions not clipped (a linear projection, so residuals aggregate linearly; not NNLS). Same band mask as the library (water and fill bands out); 2018 divided by `endmember_gain_CRBU_2018.csv` first.
+- **Outputs, 1 m only:** S, V, D fractions; RMS misfit; residual PCA (a fixed basis fitted once on a stratified sample across domains and both years, so scores compare); the projection matrix and EMs published so the full residual can be computed from reflectance on demand. No full residual cube.
+- **Masks:** snow (outside the SVD model; use the stage-1 snow rule), water, deep shade (high D, where 1 m residuals are mostly noise; threshold from the prototype), fill / no-data.
+- **Optional utility test:** residual PCs vs the 20 classifier PCs in the meadow classifier CV (separation; does it shrink the 2018 ↔ 2025 year effect?). CV only; re-inference stays on hold.
+
+**Metrics, thresholds and benchmarks (proposed 2026-12-30; freeze before any locked test set is used).**
+
+*Principles*
+- **A scorecard, not a single number.** Every method or library change runs the whole scorecard. Accept a change only if (a) its target objective's primary metric improves beyond noise (site-bootstrap 90% CI excludes 0), (b) no other objective's primary metric degrades by more than 0.02 absolute bias or 10% relative MAE, and (c) no guardrail falls below its minimum. Each run appends a row (git commit, library, mode) to a scorecard log.
+- **Dev vs locked test.** Tuning happens only on dev sets. Locked sets are scored at milestones, not used to choose between variants. Splits are by site. Task C is already dev: we tuned the lichen / snag change on it.
+- **Bias and precision separately.** Report bias, MAE, calibration slope (Theil–Sen) and r. A bias fix is not a precision fix (the 2026-12-30 change cut NPV bias but not NPV r).
+- **Worst case, not just the mean.** Every metric by domain (and elevation band / stratum where relevant); the worst domain must meet the minimum.
+- **Thresholds relative to noise floors**, below; targets are aspirations, minimums are ship / no-ship.
+
+*Noise floors*
+- Plot-footprint mismatch (1 m² plots vs 2–28 AOP pixels): median absolute error ≈ 0.11 (dryland MESMA test).
+- Drone point-intercept sampling: binomial SE up to 0.10 (25 points, Task A) and 0.125 (16 points, Task C).
+- Drone label repeatability: Task A QA, 5 fully repeated cells: mean |Δ| sunlit GV 0.19, mineral 0.17, NPV 0.07; dryland 0.03. Too few: label ~10 more QA cells before using it.
+- 2018 ↔ 2025 registration: ~1 m between flights.
+- **AOP vs ground coordinates: ~1.3–2.3 m** (a known GNSS shift; user, 2026-12-30). The 2018, 2023, 2025 and 2026 plots and the live tree / shrub crowns are already in the AOP frame. The drone mosaics are handled by the per-site offsets in `drone_review/sites.csv`. Only the drone-delineated dead crowns needed shifting (done in `dead_crowns_2025.csv`). Residual misregistration is ~0.5 m (1σ), so pixel-level scoring of 1 m² targets uses coverage-weighted pixels or homogeneous 3 × 3 neighbourhoods.
+
+*Benchmarks.* One site split for every site-based locked set: `data/small_reference/benchmark_site_split.csv`. Test sites, chosen to balance dead-crown species within each domain: AlmontNorth, OneMileUpper (ALMO); CarbonCreek, GothicTownsiteDryMeadow, NorthPoleBasin, Snodgrass (CRBU); RockyBrook (UPTA). Task A `random` cells stay a separate locked set at every site.
+
+
+| ID | Dataset | n | Measures | Role | Caveats |
+|---|---|---|---|---|---|
+| B1 | 2025 meadow plots (field cover by species: grass + forb, dryland shrubs, NPV, dirt, rock) | 349 | obj 1, 2 at plot footprint | dev for definitions; test with leave-one-site-out | classifier training data; 1 m² vs footprint |
+| B2 | 2023 vegmap plots, AOP-pixel-snapped 1 m² | 233 | obj 1 at 1 m | **locked test** | CRBU only; 2023 vs 2025 imagery |
+| B2b | 2026 supplemental plots, GNSS polygons ~1 m² | 117 | obj 1 at 1 m, ALMO and UPTA | **locked test** (with B2 gives all three domains) | 2026 vs 2025 imagery; classifier training data, never used by unmixing |
+| B1t | 2025 meadow plots at the 7 test sites (`benchmark_site_split.csv`) | 140 of 349 | obj 1, 2, same year as the imagery | **locked test** (user: hold back ~1/3) | the 209 at the 11 dev sites stay dev |
+| B3a | Drone Task A targeted cells (3 m, 25 points) | 67 labelled | GV, dryland, NPV, soil fractions | dev | targeted strata |
+| B3b | Drone Task A `random` cells | 25 (unlabelled) | unbiased map-wide accuracy | **locked test** | label them |
+| B3c | Drone Task A `dryland_chm` cells | 10 (unlabelled) | obj 2 | **locked test** | label them |
+| B4 | Drone Task C substrate pixels (1 m, 16 points) | 317 | ground NPV / soil, pure-material recall | dev only | tuned on |
+| B5 | Drone Task B labelled pixels | 360 | pure-material recall | dev | single labels |
+| B6 | Mapped standing-dead crowns, 18 sites, shifted to the AOP frame, **usable subset**: ≥ 1 pixel ≥ 75% inside the crown under 0.5 m jitter (`dead_crowns_2025.csv`) | 160 of 392 (~880 px) | obj 3 | test sites (user-approved 2026-12-30) → 81 test / 79 dev crowns | positives only; PSME 66 of 160, 64 of them in ALMO; aspen scored separately (see "Dead crowns") |
+| B6n | Live-canopy negatives: pure conifer / deciduous-tree pixels (CHM ≥ 3, high NDVI), conifer interiors | — | obj 3 false dead | dev / test by site | not drone-verified |
+| B7 | Proximal plots: ASD spectrum + field cover | 25 | library / model error without geolocation or atmosphere | test | small n |
+| B8 | 2018 ↔ 2025 stable ground: v2 bare pairs (845), linked mineral pairs, conifer interiors, roads | ~1,000+ | obj 4 false change; SMR residual stability | test | homogeneous 3×3 only |
+| B9 | Synthetic mixtures of held-out pure spectra (drone pure pixels, crowns) | any | identifiability with known fractions | dev | linear mixing assumed |
+| B10 | 2018 CRBU plots (Bare / Litter / fractional cover) | — | 2018 accuracy parity | test | site crosswalk pending |
+
+*Per objective* (target / minimum)
+
+| Objective | Primary metrics | Target / minimum | Guardrails |
+|---|---|---|---|
+| 1 Grass/forb GV | Bias, MAE, slope vs B2 + B2b (1 m, all domains) and B1t (footprint, same year); r vs B3 | \|bias\| ≤ 0.03 / 0.05 overall, ≤ 0.08 worst domain; MAE ≤ 0.12 / 0.14 on B1; slope 0.9–1.1 / 0.8–1.2; r ≥ 0.85 / 0.75 (now 0.83, bias −0.02 on held-out cells) | total GV bias; must not absorb dryland shrub (GV error in B1 plots with > 20% dryland) |
+| 2 Dryland shrub | Detection and false presence vs B1 + B3c; bias in heavy-sage plots | plots > 20% dryland with predicted > 0.10: ≥ 90% / 80% (stratum now 76%); plots with none: mean predicted ≤ 0.02 / 0.03, ≤ 5% / 10% above 0.10; bias in > 20% plots within ± 0.05 / 0.10 | herbaceous GV bias in non-dryland plots moves ≤ 0.02 |
+| 3 Dead canopy | B6 test crowns, conifers (aspen exploratory): crown-level recall (coverage-weighted mean dead share over the crown's pixels ≥ 0.3), each crown weighted equally and reported by species; B6n false dead; site dead-canopy area vs mapped | recall ≥ 0.85 / 0.75; live canopy mean dead ≤ 0.03 / 0.05 and ≤ 5% of pixels > 0.3; area within ± 15% / 25% where mapping is complete | canopy GV in live crowns; ground NPV / soil unchanged |
+| 4 Change, CRBU | B8 stable-ground Δ per fraction → minimum detectable change (MDC = p95 \|Δ\|); 2018 vs 2025 accuracy parity (B10 vs B1) | median Δ within ± 0.01 / 0.02; MDC ≤ 0.07 / 0.10; parity: bias difference ≤ 0.03; ≥ 95% of 2025-dead-crown pixels with Δdead ≥ −MDC (no "resurrection") | SVD V-change vs herbaceous-GV change r ≥ 0.7 on non-canopy pixels |
+| 5 SMR | Misfit; fraction plausibility; EM sensitivity; residual stability; (optional) utility | misfit median ≤ 0.03 and ≥ 90% of unmasked pixels < 0.03 (paper benchmark); any fraction outside [−0.05, 1.05] ≤ 5% / 10% (9% now on Task C); fraction r across EM permutations ≥ 0.98; residual-PCA basis principal angles < 10° between independent samples / years; stable-ground cross-year residual difference ≤ within-year neighbour difference | residual-PC CV balanced accuracy ≥ PC baseline (if run) |
+
+*Cross-cutting guardrails (every run)*
+- Pure-material recall on B4 / B5: NPV, soil, rock → own class ≥ 0.70.
+- Ground NPV / soil (secondary): Task C NPV bias must not regress by > 0.03 from +0.12.
+- Fit quality: share of pixels with bundle RMSE > 0.02; shade-fraction distribution by stratum.
+- Spatial artifacts: median fraction difference across flight-line overlaps ≤ 0.03; tile-seam visual check on the prototype maps.
+
+*To make it operational*
+1. Label B3b (25 random cells), B3c (10 dryland_chm cells) and ~10 QA cells (user).
+2. Re-select `wood_crown` candidates with the crowns shifted to the AOP frame (stage 1 `--dead-crowns`); extract AOP spectra at B2 / B2b / B1t plots and B6 crowns (local reads work, ~10 s per 500 m block).
+3. Define B8 for CRBU (bare pairs, conifer interiors, road centrelines).
+4. `code/python/unmix_scorecard.py`: runs every available benchmark for a library / mode and appends to a committed scorecard log.
+5. Baseline run with the current library; then freeze thresholds (adjust once, against noise floors, before any locked set is scored).
+
+**Dead crowns (checked 2026-12-30).** 392 polygons, 18 sites (`tree_mortality/Json_Files/*_Crowns.shp`, digitized on the drone mosaics); species from the RTK stem points (`CHESS.gdb` `Tree_Mortality_Final`, 434 points, median RMS 0.25 m): PICO 112, ABLA 76, PSME 72, POTR 69, PIEN 63. Every stem point falls inside its crown.
+- **Frame:** the crowns are in ground (drone / RTK) coordinates, not AOP. Shifting them over the 1 m AOP CHM to maximize height inside the crowns gives about (−1.25, +0.5) m at 12 of 18 sites, within ~1 m of the drone → AOP offset; the other 6 are low-CHM or few-crown sites where the CHM fit is unreliable. Applying the drone → AOP offset lowers crown-pixel NDVI for every conifer (PICO 0.57 → 0.43, PSME 0.54 → 0.38, ABLA 0.70 → 0.54).
+- **Consequence for the library:** stage 1 selected `wood_crown` pixels in the raw frame. After the shift, 170 of 261 candidates are ≥ 50% inside a crown; 4 of the 13 library `wood_crown` members fall mostly off-crown (coverage 0, 0, 0, 0.28). Re-select with shifted crowns.
+- **Size:** median crown 3.1 m²; 58% < 4 m², 82% < 9 m² (PSME median 13 m², others 2–4 m²). With 0.5 m residual misregistration, 160 crowns (41%) keep a pixel ≥ 75% inside: PSME 66, PICO 35, ABLA 24, PIEN 24, POTR 11. Two ALMO sites hold 70 of them.
+- **Aspen:** dead POTR crown pixels stay green after the shift (median NDVI 0.73 vs 0.38–0.54 for conifers): open dead canopy over a green understory. At 1 m they read as GV-dominated, so the canopy-NPV definition of dead canopy can't see them. User (2026-12-30): open to another signal, but it's hard. Aspen is out of the locked obj-3 metrics; exploratory candidates: canopy GV deficit where CHM is tall (GV fraction vs the expected for live aspen at that height); NIR / canopy-structure shape in the SVD residual; 2018 → 2025 GV loss in aspen stands for the change objective. Only 11 usable aspen crowns, so any of these needs more aspen labels.
+- **Files:** `data/small_reference/dead_crowns_2025.csv` (all 392: site, shapefile FID, species from the stem points, area, shift into the AOP frame, usable pixels with and without 0.5 m jitter, split). The polygons stay on the lab Drive; translate each by its `shift_e`, `shift_n`.
+
+**Secondary (ground NPV / soil), demoted 2026-12-30:** member review moved the bias by 0.003; ground NPV precision is weak (r ≈ 0.1). Ship ground NPV / soil flagged. Kept, at low priority:
+- Pick round 2 (user) and pick extraction (Claude, then Hub): snap to pixel centre, `extent_m` expansion, 2018 gain, site grouping.
+- Bundle review NPV round 2 (51 pending) and a short soil pass; `reason` for the round-1 drops (`noise` especially).
+- Candidate rule fixes in `prune_endmember_candidates.py`: rule-sourced NPV `cr_angle` ≤ ~7.5° and an NPV (not lichen) CR match for litter and wood; crowns exempt. 4c `--out-max` 0.02 → ~0.005–0.01; seed 4c with reviewed keeps; noise / terrain-artifact filter for canopy pools once tagged cases exist.
+- Apply the 2025 bundle decisions to the linked 2018 pools (no `bundle_review_2018.csv`).
+- If the overlap needs it: SWIR-2 weighting; MESMA one-endmember-per-class; 4f sub-bundles only in open meadow and talus strata.
+
+**Open questions for the user:**
+- Frame herbaceous change as condition-dependent (two snapshots can't separate weather / phenology from trend), or normalize on stable references?
+- Dead canopy: standing dead trees only, or dead shrub canopy too? (Dead aspen: exploratory, out of the locked metrics; see "Dead crowns".)
+- Lift the classifier hold for the dryland stratum?
+
+**Later**
+- Dryland shrub: canopy-pure endmember from the Task A digitized cover (regress to 100%); direct cover / presence model to replace the class-based stratum.
+- Decisions: soil and rock reported separately or as "mineral substrate"; geology stratifier (see "Open decisions").
+- Drop the NEON fill bands at the next classifier PCA refit.
 
 **Done**
 - Stages 1–3, 3b in-situ ingest, 3c ground → AOP bridge, 4a automated pruning, 4b cluster review (2026-12-15 → 18).
@@ -66,23 +187,9 @@ This list is the current one; the "Next" notes in the dated sections below are h
 - Pick round 1, heads-up on the 2025 mosaics (user, 2026-12-27/28): 44 mineral picks, all confidence 3 but one: rock_outcrop 17, gravel_talus 14, soil_light 7, soil_dark 5, soil_mid 1 (ALMO 16, CRBU 23, UPTA 5). No NPV yet; `site` not filled.
 - NPV bundle review round 1 (user, 2026-12-29): 36 keep, 33 drop of 69; applied, 2025 library rebuilt (259 rows; NPV 67, of which 40 are new and pending). See "Bundle member review".
 - Drone Task C sampled and built: 359 substrate pixels for 4×4 point-intercept fractions (2026-12-29). See "Drone labelling".
+- Drone Task C labelled (user, 2026-12-30): 317 of 359 pixels. Pure NPV / soil / rock separate spectrally; the NPV bias is structural.
+- Library change (2026-12-30): lichen_rock → soil; wood / wood_crown → `stratum = canopy`. Task C NPV bias +0.20 → +0.12, drone cells +0.13 → +0.06. Commit e0392fa.
 
-**To do**
-1. **Pick round 2 (user):** litter, wood and standing_dead with the drone imagery, plus more soil_dark and soil_mid. Targets per label: ≥ 30 picks from ≥ 8 sites in ≥ 2 domains, ≤ 5 per site; contrasting dark-soil / NPV pairs near each other where possible; spread wood away from SpringCreek, AlmontSouth and TrailCreek.
-2. **Bundle member review (user):** NPV round 2 (the 40 new members; tag a drop reason, keys 1–7), then soil (`--classes soil`). Also fill `reason` for the round-1 drops in `bundle_review_2025.csv`, `noise` ones especially. Export → `apply` → rebuild the library (4c), then the 2018 link/pool steps and the 4f libraries that derive from it. See "Bundle member review".
-2b. **Candidate rule fixes (Claude, after the noise cases are tagged):** in `prune_endmember_candidates.py`, for rule-sourced NPV require `cr_angle` ≤ ~7.5° and, for litter and wood, an NPV (not lichen) CR match; crowns exempt. In 4c, `--out-max` 0.02 → ~0.005–0.01. A noise / terrain-artifact filter for canopy pools once tagged cases exist. Seed 4c selection with reviewed keeps (9 of 36 fell out on the rebuild).
-2d. **Done 2026-12-30:** lichen_rock is class soil; snag members (wood, wood_crown) are `stratum = canopy` (stratum_only); drone ground wood tested and left off. 2025, 2018, pooled variants and substrate libraries rebuilt; see "Task C results". Manual bundle review is low leverage on this test; keep soil review short. Still open: apply the 2025 bundle decisions to the linked 2018 pools (no `bundle_review_2018.csv`).
-2c. **Drone Task C (user, labelled 2026-12-30):** label the 359 substrate pixels (tab C, 16 points each). Gives pure litter / soil members independent of the rules, a direct test of the soil–NPV overlap (step 4), and known-fraction mixtures for stage 5.
-3. **Pick extraction (Claude, then Hub):** extend the extract to read the picks GeoPackage (snap to pixel centre; expand `extent_m` to its neighbours; gain-correct 2018 picks); assign a site group by spatial clustering where `site` is blank. Round 1 can run ahead of round 2.
-4. **Rerun the 4f CV** with picks + drone labels: is the soil–NPV overlap an artifact of the candidate pools and labels so far, or real spectral overlap? Early run once dark substrate and NPV are each about two-thirds of the way to 30.
-5. **If the overlap is real, the algorithm lever:** SWIR-2 (2050–2200 nm) weighting; MESMA one-endmember-per-class; sub-bundles only in open meadow and talus strata.
-6. **Stage 5:** the `unmix` product; runs per pooling mode on CRBU plots, drone cells and 2018 plots. Judge pooling on 2018→2025 stability on stable ground, not 2025 accuracy. 2018 imagery is divided by `endmember_gain_CRBU_2018.csv` first.
-7. **Stage 6 validation.**
-
-**Later**
-- Dryland shrub: canopy-pure endmember from the Task A digitized cover (regress to 100%); direct cover / presence model to replace the class-based stratum.
-- Decisions: soil and rock reported separately or as "mineral substrate"; sum-to-one; lichen on rock; geology stratifier (see "Open decisions").
-- Drop the NEON fill bands at the next classifier PCA refit. Classifier re-inference is on hold.
 
 ## Stage 1 rules (r1 → r4, 2026-12-15/17)
 
