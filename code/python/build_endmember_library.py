@@ -30,6 +30,12 @@ bundle that consumers build.
   canopy         wood, wood_crown: snags (CHM >= 2 m). On ground pixels they
                  modelled rock and mixed substrate as NPV.
   dryland_shrub  the crown-median row above.
+Canopy green purity (2026-12-30): canopy-stratum candidates (wood, wood_crown)
+are dropped when live foliage shows. Chlorophyll (~680 nm) and leaf-water
+(~1200 nm) band depths are scaled 0 = median in-situ wood target, 1 = median
+conifer candidate of the same pool; the larger of the two must be <=
+--canopy-green-max (0.20; <= 0 disables). Kept crown pixels had a median of 0.20
+under the NDVI <= 0.4 stage-1 rule alone.
 lichen_rock is class soil (in situ it is lichen-crusted rock: drone pixels 76%
 rock, 18% lichen, 0 litter); --lichen-npv restores class npv.
 Ground wood (opt-in, --ground-wood): wood_ground, selected (same greedy coverage) from drone-verified
@@ -62,6 +68,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from build_cluster_review import green_depths  # noqa: E402
 from prune_endmember_candidates import LIB_RANGE, band_mask, fill_bands  # noqa: E402
 
 logger = logging.getLogger("build_endmember_library")
@@ -69,6 +76,7 @@ logger = logging.getLogger("build_endmember_library")
 RELABEL = {"shrub": ("gv", "shrub"), "rock": ("soil", "rock")}
 CLASS_OVERRIDE = {"lichen_rock": "soil"}
 STRATUM = {"wood": "canopy", "wood_crown": "canopy"}
+INSITU = Path("data/derived/endmembers/insitu_targets_2025_neon.csv")
 DRYLAND_GENERA = ("Artemisia", "Chrysothamnus", "Ericameria", "Purshia")
 DRYLAND_HERBACEOUS = ("frigida", "dracunculus", "campestris")
 
@@ -124,7 +132,28 @@ def load_pool(a, dom: str, wl: np.ndarray) -> tuple[pd.DataFrame, np.ndarray, np
     m = m.merge(s, on="point_id")
     R = m[cols].to_numpy(np.float32)
     m = m.drop(columns=cols)
+    m, R = canopy_purity(m, R, a, wl, dom)
     return m, R, cols
+
+
+def canopy_purity(m: pd.DataFrame, R: np.ndarray, a, wl: np.ndarray, dom: str):
+    lim = getattr(a, "canopy_green_max", 0.20)
+    can = m.subclass.isin(list(STRATUM)).to_numpy()
+    con = m.subclass.eq("conifer").to_numpy()
+    if lim is None or lim <= 0 or not can.any() or not con.any():
+        return m, R
+    t = pd.read_csv(getattr(a, "insitu", INSITU))
+    lo = np.median(np.column_stack(green_depths(
+        t[t.subclass == "wood"].filter(regex=r"^b\d{3}$").to_numpy(float), wl)), axis=0)
+    c, h = green_depths(R.astype(float), wl)
+    hi = np.array([np.nanmedian(c[con]), np.nanmedian(h[con])])
+    g = np.maximum((c - lo[0]) / (hi[0] - lo[0]), (h - lo[1]) / (hi[1] - lo[1]))
+    drop = can & ~(g <= lim)
+    if drop.any():
+        logger.info("%s: canopy green purity (<= %.2f) dropped %s", dom, lim,
+                    m[drop].groupby("subclass").size().to_dict())
+    keep = ~drop
+    return m[keep].reset_index(drop=True), R[keep]
 
 
 def model(E: np.ndarray, X: np.ndarray, a) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -319,6 +348,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-dryland", action="store_true",
                    help="Skip the dryland_shrub crown median (link_endmember_library.py "
                         "dryland adds a linked one for another year).")
+    p.add_argument("--canopy-green-max", type=float, default=0.20,
+                   help="Max green proxy (0 = in-situ wood, 1 = median conifer) for canopy candidates; <= 0 off.")
+    p.add_argument("--insitu", type=Path, default=INSITU)
     p.add_argument("--lichen-npv", action="store_true", help="Keep lichen_rock in class npv (pre 2026-12-30).")
     p.add_argument("--ground-wood", action="store_true",
                    help="Add the drone-verified wood_ground bundle (off: it raised the Task C NPV bias).")

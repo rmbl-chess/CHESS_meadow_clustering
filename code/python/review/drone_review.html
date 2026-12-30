@@ -43,13 +43,14 @@
 <header>
   <h1>Drone labelling</h1>
   <div class="tabs" id="tabs">
-    <button data-m="cell">A · Cells</button><button data-m="pixel">B · Pixels</button><button data-m="sub">C · Substrate</button><button data-m="cell-qa">QA cells</button><button data-m="pixel-qa">QA pixels</button><button data-m="sub-qa">QA substrate</button>
+    <button data-m="cell-pri">★ Priority</button><button data-m="cell">A · Cells</button><button data-m="pixel">B · Pixels</button><button data-m="sub">C · Substrate</button><button data-m="cell-qa">QA cells</button><button data-m="pixel-qa">QA pixels</button><button data-m="sub-qa">QA substrate</button>
   </div>
   <label>Reviewer <input type="text" id="reviewer" placeholder="initials"></label>
   <button class="btn" id="export">Export CSV</button>
   <label class="btn">Import CSV <input type="file" id="import" accept=".csv" multiple hidden></label>
   <span id="progress"></span>
 </header>
+<div id="todo" class="hint" style="padding:6px 16px;background:#fffbe6;border-bottom:1px solid var(--line)"></div>
 <main>
   <div id="list"></div>
   <div id="view">
@@ -80,16 +81,20 @@
                   lichen:"lichen / moss", mixed:"mixed (no single material ≥ ~80%)", reject:"reject (misregistered, veg, unclear)" };
   const grid = o => { const g = []; for (const dy of [...o].reverse()) for (const dx of o) g.push([dx, dy]); return g; };
   const PTSET = { cell: grid(D.point_offsets), sub: grid(D.sub_offsets || []) };
+  const PTS_C = PTSET.cell;
   const BOX = { cell: 1.5, sub: 0.5 };                 // half-width (m) of the labelled square
   const LOUPE = { cell: 0.6, sub: 0.3 };               // loupe half-width (m)
   const PX = D.chip_px / (2 * D.chip_half);           // chip px per metre
   const store = JSON.parse(localStorage.getItem(KEY) || '{"labels":{},"reviewer":""}');
   const save = () => localStorage.setItem(KEY, JSON.stringify(store));
-  let mode = "cell", idx = 0, pt = 0, layer = "rgb";
+  let mode = "cell-pri", idx = 0, pt = 0, layer = "rgb";
+  // locked-test cells first (docs/unmixing_plan.md, "Metrics, thresholds and benchmarks")
+  const PRIORITY = ["random", "dryland_chm"];
 
   const items = () => {
     const qa = mode.endsWith("-qa");
     const arr = { cell: D.cells, pixel: D.pixels, sub: D.subs || [] }[taskOf()];
+    if (mode === "cell-pri") return PRIORITY.flatMap(st => arr.filter(r => r.stratum === st));
     return qa ? arr.filter(r => r.qa) : arr;
   };
   const idOf = r => r.cell_id || r.pixel_id || r.sub_id;
@@ -212,7 +217,20 @@
       : "<b>Keys:</b> label 0–8 (advances) · j / k next / previous · n next unlabelled · c toggle RGB / CHM.")
       + " Labels save in this browser; Export CSV when done (or at breaks). QA tabs repeat 10% of items blind.";
   }
-  function render() { renderTabs(); renderKeys(); renderStage(); renderInfo(); renderProgress(); renderList(); }
+  function renderTodo() {
+    const done = (pass, list) => list.filter(r => {
+      const b = (store.labels[pass] || {}).cell?.[r.cell_id]; return b && Object.keys(b.points).length >= PTS_C.length; }).length;
+    const pri = D.cells.filter(r => PRIORITY.includes(r.stratum));
+    const mm = D.cells.filter(r => r.stratum === "mixed_meadow"), qa = D.cells.filter(r => r.qa);
+    const qaPairs = qa.filter(r => done("main", [r]) && done("qa", [r])).length;
+    const item = (n, t, d, tot, note) => `<b>${n}. ${t}</b> ${d} / ${tot}${note ? ` <span style="opacity:.75">(${note})</span>` : ""}`;
+    document.getElementById("todo").innerHTML = "<b>To do while the extractions run:</b> &nbsp; " + [
+      item(1, "★ Priority cells", done("main", pri), pri.length, "25 random + 10 dryland canopy-height cells: locked test sets, label as usual"),
+      item(2, "Mixed-meadow cells", done("main", mm), mm.length, "A · Cells tab; also completes 4 QA pairs"),
+      item(3, "QA cells", done("qa", qa), qa.length, `blind repeats in the QA cells tab, best on another day; ${qaPairs} complete pairs`),
+    ].join(" &nbsp;·&nbsp; ") + " &nbsp;·&nbsp; Export CSV when done.";
+  }
+  function render() { renderTodo(); renderTabs(); renderKeys(); renderStage(); renderInfo(); renderProgress(); renderList(); }
 
   function nextOpen(from) {
     const it = items();

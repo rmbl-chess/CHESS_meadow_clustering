@@ -85,6 +85,7 @@ DRYLAND_TAXA = ["Artemisia tridentata", "Artemisia cana", "Chrysothamnus viscidi
                 "Chrysothamnus depressus", "Ericameria nauseosa", "Purshia tridentata"]
 CELL_LABELS = {"1": "gv", "2": "dryland_shrub", "3": "npv", "4": "soil", "5": "rock",
                "6": "shadow", "7": "other"}
+QA_EXTRA_STRATA = ("plot_npv", "plot_low", "dryland_plot_hi", "dryland_plot_lo", "plot_soil")
 SUB_OFFSETS = (-0.375, -0.125, 0.125, 0.375)        # Task C: 4x4 points in the 1 m pixel
 SUB_LABELS = {"1": "gv", "2": "litter", "3": "wood", "4": "soil", "5": "rock", "6": "lichen",
               "7": "shadow", "8": "other"}
@@ -666,6 +667,11 @@ def build(a: argparse.Namespace) -> int:
                 logger.info("  %d/%d chips (%.1f min)", k, len(jobs), (time.time() - t0) / 60)
     rng = np.random.RandomState(a.seed)
     qa_c = set(C.cell_id.sample(frac=a.qa_frac, random_state=rng))
+    # extra QA cells (2026-12-30) from fully labelled strata without QA yet, so repeat
+    # pairs don't wait on new main labels; a separate draw keeps the original 10% set fixed
+    pool = C[~C.cell_id.isin(qa_c) & C.stratum.isin(QA_EXTRA_STRATA)]
+    qa_c |= set(pool.cell_id.sample(n=min(a.qa_extra_cells, len(pool)),
+                                    random_state=np.random.RandomState(a.seed + 7)))
     qa_p = set(X.pixel_id.sample(frac=a.qa_frac, random_state=rng))
     qa_s = set(S.sub_id.sample(frac=a.qa_frac, random_state=np.random.RandomState(a.seed + 3)))
 
@@ -781,6 +787,8 @@ def build_parser() -> argparse.ArgumentParser:
     bu = sp.add_parser("build")
     bu.add_argument("--workers", type=int, default=8)
     bu.add_argument("--qa-frac", type=float, default=0.10)
+    bu.add_argument("--qa-extra-cells", type=int, default=8,
+                    help="Extra QA cells from labelled strata on top of --qa-frac.")
     ap = sp.add_parser("apply")
     ap.add_argument("labels", type=Path, nargs="+")
     return p
