@@ -48,20 +48,25 @@ shrub_features_raw <- shrub_vs$joined |>
   dplyr::inner_join(shrub_train, by = c("site_number", "Year")) |>
   dplyr::filter(!is.na(final_label))
 
-# Reconstruct keep_cols: pick the rfl_band_* columns whose wavelengths match
-# the meadow PCA's keep_wl (within tolerance). Order matches keep_wl.
-rfl_cols  <- grep("^rfl_band_", names(shrub_features_raw), value = TRUE)
-band_nums <- as.integer(stringr::str_extract(rfl_cols, "\\d+$"))
-band_wl_all <- shrub_vs$wavelengths$center_wavelength_nm[
-                 match(band_nums, shrub_vs$wavelengths$band_number)]
-keep_idx  <- vapply(keep_wl,
-                    function(w) which.min(abs(band_wl_all - w)),
-                    integer(1))
-keep_cols <- rfl_cols[keep_idx]
-stopifnot(length(keep_cols) == length(keep_wl))
-cat(sprintf("Matched %d shrub bands to meadow PCA basis (max drift %.2f nm)\n",
-            length(keep_cols),
-            max(abs(band_wl_all[keep_idx] - keep_wl))))
+# Reconstruct keep_cols BY BAND NUMBER with meadow/05's water-mask rule. The
+# wavelength tables are the ESS-DIVE ones (SWIR rounded to 10 nm), so
+# nearest-wavelength matching on keep_wl duplicated bands (348 -> 236 distinct;
+# fixed 2026-12-31, the same bug as the Python tools' eb5198b).
+water_rule <- function(w) (w >= 1340 & w <= 1450) | (w >= 1800 & w <= 1950) | w > 2400
+keep_bands <- function(df, wl_tab) {
+  cols <- grep("^rfl_band_", names(df), value = TRUE)
+  bn <- as.integer(stringr::str_extract(cols, "\\d+$"))
+  bn[!water_rule(wl_tab$center_wavelength_nm[match(bn, wl_tab$band_number)])]
+}
+vs_m <- readRDS("data/derived/veg_spectra.rds")
+meadow_bands <- keep_bands(vs_m$joined, vs_m$wavelengths)
+rm(vs_m)
+shrub_bands <- keep_bands(shrub_features_raw, shrub_vs$wavelengths)
+stopifnot(identical(meadow_bands, shrub_bands), length(shrub_bands) == length(keep_wl),
+          !anyDuplicated(shrub_bands))
+keep_cols <- sprintf("rfl_band_%d", shrub_bands)
+cat(sprintf("Shrub bands for the meadow PCA basis: %d (by band number, all distinct)\n",
+            length(keep_cols)))
 
 spec_mat <- as.matrix(shrub_features_raw[, keep_cols])
 spec_ctr <- sweep(spec_mat, 2, pca$center, FUN = "-")

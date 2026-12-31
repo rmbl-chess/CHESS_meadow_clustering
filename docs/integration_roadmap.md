@@ -72,7 +72,26 @@ ESS-DIVE wavelength table (SWIR rounded to 10 nm), so nearest-wavelength matchin
 bug fixed in the Python inference tools on 2026-11-30 (eb5198b), but `02` was never fixed. Effects:
 (1) the production CV (0.646; shrub recall 0.51) is likely inflated, because shrub rows carry a processing artefact
 meadow rows lack; (2) shrub training rows do not match the regenerated mosaics. Fix: match by band number
-(as `resolve_kept_bands()`). That needs a `02` rerun, which is part of the on-hold re-inference chain, so it is the user's call.
+(as `resolve_kept_bands()`).
+2018 meadow rows match production exactly; the r 0.90 above came from re-normalizing the stored means in this benchmark, not from production.
+
+**Fixed and rerun 2026-12-31 (user decision):** `02` now selects shrub bands by band number with `05`'s water-mask rule
+and asserts the set equals the meadow set (348 distinct). Joint CV (`data/derived/experiments/joint02_rerun.log`):
+
+| | before | after |
+|---|---|---|
+| overall accuracy (unweighted / balanced) | 0.642 / 0.646 | 0.606 / 0.606 |
+| meadow mean balanced recall (45 classes) | 0.566 | 0.566 |
+| shrub mean balanced recall (15 classes) | 0.524 | 0.423 |
+| share of misclassified shrub sites predicted as a meadow class | 0.07 | 0.62 |
+| share of misclassified meadow sites predicted as a shrub class | 0.02 | 0.09 |
+
+Biggest shrub drops: *Artemisia tridentata* 0.79 → 0.29 (now confused with MD13 / MM26), *Dasiphora fruticosa* 0.71 → 0.32,
+*Sambucus racemosa* 0.42 → 0.11. Meadow recall does not move. Before the fix, shrub errors stayed inside the shrub
+classes, which is the signature of a row-type tag. The new numbers are the honest shrub accuracy on these features. The
+production COGs in `aop_classified/` were trained on the old table, so they carry the mismatch until re-inference
+(still on hold). Sagebrush vs dry meadow is now the main shrub weakness: a target for U5 (structure stage) and for
+DOY / CHM covariates.
 
 **Decision:** keep the L2-normalized PCs as the classifier feature space. SMR outputs stay an unmixing product
 (objective 5), not classifier inputs. The unmixing → classification value is in U3 (change gating), U4
