@@ -232,9 +232,21 @@ def plot_split(d: pd.DataFrame, year: int) -> pd.Series:
     return d.site_number.map(dict(zip(b.site_number, b.split)))
 
 
+def dryland_plot_cover(split: str) -> dict:
+    """Supervised dryland cover per plot, keyed (year, site_number): dev = leave-one-group-out predictions."""
+    if split != "dev":
+        raise SystemExit("--herb-dry model is dev-only so far: locked needs model predictions for the 2023 plots")
+    S = pd.read_csv("data/derived/dryland_model/dryland_cv_dev.csv")
+    S = S[S.source.isin(["plots25", "plots26"])]
+    return {(2000 + int(src[-2:]), int(float(i))): p for src, i, p in zip(S.source, S.id, S.pred)}
+
+
 def score_plots(U, wl, a, log: Log, split: str):
     rc = [f"rfl_band_{i + 1}" for i in range(len(wl))]
     allP = []
+    if a.herb_dry == "model":                  # round 1, E11: herb = GV - c * D instead of the class-map stratum
+        Dp = dryland_plot_cover(split)
+        c_dry = pd.read_csv(a.dry_coef).c_dryland.iloc[0]
     for year, f in PLOT_FILES.items():
         d = pd.read_csv(Path("data/raw/ESS-DIVE-Spectra") / f,
                         usecols=["site_number", "domain", "sampling_area", "site_type", "x_utm", "y_utm"] + rc)
@@ -247,11 +259,18 @@ def score_plots(U, wl, a, log: Log, split: str):
         if m.empty:
             continue
         chm = chm_at(m.domain.to_numpy(), m.x_utm.to_numpy(), m.y_utm.to_numpy())
-        dry = dryland_at(m.domain.to_numpy(), m.x_utm.to_numpy(), m.y_utm.to_numpy())
+        if a.herb_dry == "model":
+            dry = np.zeros(len(m), bool)
+        else:
+            dry = dryland_at(m.domain.to_numpy(), m.x_utm.to_numpy(), m.y_utm.to_numpy())
         F = U.run(m[rc].to_numpy(float), m.domain.to_numpy(), chm, dry)
         m = pd.concat([m[["site_number", "domain"]], F, pd.Series(dry, name="dry_stratum"),
                        pd.Series(chm, name="chm")], axis=1)
         m["herb"] = np.where(~m.dry_stratum & (m.chm < HERB_M), m.gv, np.nan)
+        if a.herb_dry == "model":
+            D = m.site_number.map(lambda k: Dp.get((year, int(k)), np.nan))
+            m["herb"] = np.clip(m.herb - c_dry * D, 0, None)
+            m.loc[D.isna(), "herb"] = np.nan
         P = m.groupby(["site_number", "domain"]).agg(gv=("gv", "mean"), herb=("herb", "mean"),
                                                     dryland=("dryland", "mean"), npv=("npv", "mean"),
                                                     soil=("soil", "mean")).reset_index()
@@ -509,7 +528,7 @@ def run(a: argparse.Namespace) -> int:
     R.insert(3, "set", a.sets)
     R.insert(4, "label", a.label)
     f = REF / "unmix_scorecard_log.csv"
-    R.insert(5, "options", f"feat_w={a.feat_w};feat_canopy={a.feat_canopy};lib18={a.lib18};dead={a.dead}")
+    R.insert(5, "options", f"feat_w={a.feat_w};feat_canopy={a.feat_canopy};lib18={a.lib18};dead={a.dead};herb_dry={a.herb_dry}")
     if a.out:                                          # parallel sweeps: write here, append to the log after
         R.to_csv(a.out, index=False)
     elif not a.no_log:
@@ -534,6 +553,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-log", action="store_true", help="Print only; do not append to the log.")
     p.add_argument("--dead", choices=["npv", "canopy_npv"], default="canopy_npv",
                    help="Dead canopy = all NPV in canopy pixels, or only the canopy-stratum NPV members.")
+    p.add_argument("--herb-dry", choices=["stratum", "model"], default="model",
+                   help="Objective 1: drop class-map dryland-stratum pixels, or subtract c * supervised dryland cover.")
+    p.add_argument("--dry-coef", type=Path, default=Path("data/derived/experiments/E11/dryland_gv_coef.csv"))
     p.add_argument("--out", type=Path, help="Write this run's rows here instead of appending to the log.")
     p.add_argument("--label", default="", help="Free text for the log (what changed).")
     p.add_argument("--log-level", default="INFO")

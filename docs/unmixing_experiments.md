@@ -124,5 +124,33 @@ The 18 drone "pure rock" sub-cells (16 CRBU, 8 sites) have median NDVI 0.25 and 
 feature there (crustose lichen, plants within the 1 m footprint, or co-registration). Not tuned: 18 pixels, and the
 signal is in the data. Logged as a benchmark limitation for the user.
 
-**State after E05:** 4 dev fails — live_crowns_mean_dead 0.091, stable bare NPV p95 0.163 and soil p95 0.195,
-pure rock 0.64.
+### E09 — Drop atmospherically noisy bands for bare-ground p95 — REJECTED
+
+Offline on the stable sets (adopted config): dropping < 450 nm, the 940 / 1130 nm water-vapour wings, wider
+1380 / 1880 nm windows, > 2350 nm, or all of these moves bare NPV p95 by −0.005 to +0.013 and soil p95 by
+−0.016 to +0.001, and worsens conifer p95 (up to 0.103). Residual atmospheric error is not the driver.
+
+### E10 — Co-registration / texture noise floor — running
+
+`code/python/experiments/shift_floor.py`: 3 × 3 means at all nine 1 m offsets, both years, dev stable-bare points.
+
+### E11 — Herbaceous GV = GV − c·D (supervised dryland cover) instead of the class-map stratum — ADOPTED (`--herb-dry model`, now default)
+
+Diagnosis (E07 config): dev plots with field dryland > 10% that escape the class-map stratum read herb GV
++0.19 to +0.22 too high (sage counted as green); the stratum dropped 44 of the 62 such plots and is circular on
+field plots (they trained the classifier).
+Method: unmix without a dryland member; herbaceous GV = GV (CHM < 0.5 m) − c·D, clipped at 0, where D is the
+supervised dryland cover (objective 2) and c is the GV the unmixing assigns per unit of dryland cover:
+least squares without intercept on dev drone cells (Tasks A + D, 129 cells, 16 sites, 63 with dryland),
+GV = 0.92·herb + **0.54**·dryland (site bootstrap 90% interval 0.41–0.63;
+`code/python/experiments/dryland_gv_coef.py`). Dev plots use the model's leave-one-group-out predictions.
+
+| | plots scored | pooled bias | ALMO | CRBU | UPTA | MAE | slope | r |
+|---|---|---|---|---|---|---|---|---|
+| E07b | 144 | 0.048 | −0.002 | 0.063 | 0.045 | 0.126 | 0.843 | 0.847 |
+| E11 | 193 | **0.007** | −0.016 | 0.053 | −0.022 | 0.132 | 0.931 | 0.857 |
+
+Everything else unchanged. **Open before a milestone:** the locked path needs dryland predictions for the 2023
+vegmap plots (not model samples yet); the scorecard refuses `--herb-dry model` on locked until then.
+
+**State after E11:** 3 dev fails: stable bare NPV p95 0.163, soil p95 0.195, pure rock 0.64.
