@@ -458,22 +458,42 @@ def score_stable(log: Log, wl, a, split: str):
     log.add("4", "known_change_mdc_used", mdc, "CRBU", int(k.sum()))
 
 
+def svd_invert(E: np.ndarray, X: np.ndarray, mask: np.ndarray, w: float = 10.0) -> tuple[np.ndarray, np.ndarray]:
+    """Unit-sum least squares (signed, not clipped): fractions and RMS misfit."""
+    A = np.vstack([E[:, mask].T, np.full((1, len(E)), w)])
+    B = np.hstack([X[:, mask], np.full((len(X), 1), w)])
+    F = np.linalg.lstsq(A, B.T, rcond=None)[0].T
+    return F, np.sqrt(((X[:, mask] - F @ E[:, mask]) ** 2).mean(1))
+
+
 def score_svd(log: Log, wl, a, lib: pd.DataFrame):
-    """Provisional SVD (library-median EMs) on the dev drone substrate pixels."""
+    """SVD on the dev drone substrate pixels: provisional (library-median) EMs, and local apex EMs if built."""
     bc = [f"b{i + 1:03d}" for i in range(len(wl))]
     cols = [f"rfl1_band_{i + 1}" for i in range(len(wl))]
     med = lambda subs: np.median(lib[lib.subclass.isin(subs)][bc].to_numpy(float), axis=0)  # noqa: E731
     E = np.array([med(["soil_open", "soil_bare"]), med(["herb"]), med(["water"])])
     X = pd.read_parquet(DR / "drone_substrate_spectra_2025.parquet")[cols].to_numpy(float)
     mask = band_mask(wl, LIB_RANGE) & np.isfinite(E).all(0) & np.isfinite(X).all(0)
-    w = 10.0
-    A = np.vstack([E[:, mask].T, np.full((1, 3), w)])
-    B = np.hstack([X[:, mask], np.full((len(X), 1), w)])
-    F = np.linalg.lstsq(A, B.T, rcond=None)[0].T
-    rms = np.sqrt(((X[:, mask] - F @ E[:, mask]) ** 2).mean(1))
+    F, rms = svd_invert(E, X, mask)
     log.add("5", "svd_provisional_misfit_median", np.median(rms), n=len(rms))
     log.add("5", "svd_provisional_share_misfit_lt003", (rms < 0.03).mean(), n=len(rms))
     log.add("5", "svd_provisional_share_out_of_range", ((F < -0.05) | (F > 1.05)).any(1).mean(), n=len(F))
+    f = Path("data/derived/experiments/E12/svd_local_ems_2025.csv")
+    if not f.exists():
+        return
+    L = pd.read_csv(f)
+    Eall = L[L.draw.eq("all")].set_index("em").loc[list("SVD"), bc].to_numpy(float)
+    m2 = mask & np.isfinite(Eall).all(0)
+    F, rms = svd_invert(Eall, X, m2)
+    log.add("5", "svd_local_misfit_median", np.median(rms), n=len(rms))
+    log.add("5", "svd_local_share_misfit_lt003", (rms < 0.03).mean(), n=len(rms))
+    log.add("5", "svd_local_share_out_of_range", ((F < -0.05) | (F > 1.05)).any(1).mean(), n=len(F))
+    rs = []
+    for d, g in L[L.draw.ne("all")].groupby("draw"):           # EM sensitivity (Small & Sousa 2024)
+        Fb, _ = svd_invert(g.set_index("em").loc[list("SVD"), bc].to_numpy(float), X, m2)
+        rs.append(min(np.corrcoef(F[:, k], Fb[:, k])[0, 1] for k in range(3)))
+    if rs:
+        log.add("5", "svd_local_em_sensitivity_min_r", min(rs), n=len(rs))
 
 
 def score_taskc(U, wl, log: Log):

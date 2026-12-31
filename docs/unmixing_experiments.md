@@ -156,4 +156,25 @@ test blocks) get D from the frozen dryland model on plot-mean spectra + terrain,
 could not be loaded outside its script (`Model` on `__main__`), which would also have broken the locked objective-2
 scoring (`load_dryland_model`).
 
+### E12 — Local SVD endmembers for SMR (objective 5) — BUILT
+
+`code/python/experiments/svd_local_ems.py`: 30 random valid 500 m blocks per domain × 1,500 random pixels of the
+2025 mosaics (128,750 px; 126,867 after the snow mask). PCA on the library band mask (PC1–3: 76 / 23 / 0.5% of
+variance); S, V, D = convex-hull vertices in PC1–3 spanning the largest triangle (N-FINDR with p = 3, Winter 1999),
+each the mean of the 50 nearest pixels. EM sensitivity: the same on 10 random halves of the blocks.
+- S: bright soil (6–7° from the soil_bare / soil_open library medians); V: 1.3° from the herb median (NDVI 0.91);
+  D: ≈ 0 reflectance (deep shadow / water).
+- On the dev drone substrate pixels (n = 359), unit-sum least squares, not clipped:
+
+| | provisional (library medians) | local apex |
+|---|---|---|
+| misfit median | 0.022 | **0.013** |
+| share misfit < 0.03 | 0.69 | **0.87** (paper ≈ 0.90) |
+| fractions outside [−0.05, 1.05] | 8.6% | **0.3%** |
+| EM sensitivity, min fraction r over 10 halves | — | **0.999** (plan: ≥ 0.98) |
+
+**For the user:** the frozen objective-5 thresholds are written for the provisional EMs
+(`svd_provisional_*`); the local metrics (`svd_local_*`) are logged without thresholds. Proposal: apply the same
+thresholds to the local set. The published Sousa et al. (2022) EMs still need the paper or file.
+
 **State after E11:** 3 dev fails: stable bare NPV p95 0.163, soil p95 0.195, pure rock 0.64.
