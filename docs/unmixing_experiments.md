@@ -130,9 +130,35 @@ Offline on the stable sets (adopted config): dropping < 450 nm, the 940 / 1130 n
 1380 / 1880 nm windows, > 2350 nm, or all of these moves bare NPV p95 by −0.005 to +0.013 and soil p95 by
 −0.016 to +0.001, and worsens conifer p95 (up to 0.103). Residual atmospheric error is not the driver.
 
-### E10 — Co-registration / texture noise floor — running
+### E10 — Co-registration / texture noise floor — DIAGNOSTIC: bare p95 is near the 1 m floor
 
-`code/python/experiments/shift_floor.py`: 3 × 3 means at all nine 1 m offsets, both years, dev stable-bare points.
+`code/python/experiments/shift_floor.py` (extraction) + `shift_floor_analyze.py`: 3 × 3 means at all nine 1 m
+offsets, both years, 371 dev stable-bare points (snow / water out); adopted unmixer.
+
+| p95 \|Δ\| | GV | NPV | soil |
+|---|---|---|---|
+| 2018 vs 2025, same pixel (the scorecard metric) | 0.077 | 0.163 | 0.195 |
+| 2025 vs 2025 shifted 1 m (same flight) | 0.054 | 0.073 | 0.104 |
+| 2018 vs 2018 shifted 1 m | 0.040 | 0.069 | 0.088 |
+| 2018 at its best-matching offset (optimistic co-registration) | 0.066 | 0.144 | 0.168 |
+
+- The 1 m texture + offset floor alone is ≈ 0.07 (NPV) and ≈ 0.09–0.10 (soil): the per-pixel MDC minimum (0.10)
+  leaves no margin for soil even for a perfect method.
+- Co-registration explains little: the best of nine offsets removes ≈ 0.02, and best offsets scatter in all
+  directions (no systematic shift; consistent with the stage-4d check).
+- The year delta is ≈ 2× the floor: real between-flight change in spectral shape at the same spot.
+- **SMR residual:** the cross-year residual difference is 4× the within-year neighbour difference (median 0.113
+  vs 0.028); only 5% of points meet the plan's residual-stability criterion. The residual is strongly
+  year-specific: use it for change only with care (or after a residual-space year correction, not attempted).
+
+### E13 — Do the bare swings follow illumination or terrain? — DIAGNOSTIC: no
+
+Spearman ρ of |ΔNPV| / |Δsoil| with |Δshade| 0.08 / 0.14, slope 0.07 / 0.00, northness 0.00 / 0.00, elevation
+−0.01 / −0.10, change in blue/NIR ratio 0.09 / 0.23. Steep (> 25°) points are not worse (p95 0.160 / 0.178 vs
+0.184 / 0.220). No illumination-geometry correction is indicated. **Stopped the bare-ground hunt:** what remains
+is pixel-scale between-flight change on surfaces where NPV and soil are nearly interchangeable for this
+library, on top of a floor at the threshold. For the user: per-pixel bare MDC at 1 m is ≈ 0.16 (NPV) and 0.20
+(soil); a coarser MDC (for example 3 × 3 aggregates) could be reported alongside.
 
 ### E11 — Herbaceous GV = GV − c·D (supervised dryland cover) instead of the class-map stratum — ADOPTED (`--herb-dry model`, now default)
 
@@ -149,6 +175,17 @@ GV = 0.92·herb + **0.54**·dryland (site bootstrap 90% interval 0.41–0.63;
 |---|---|---|---|---|---|---|---|---|
 | E07b | 144 | 0.048 | −0.002 | 0.063 | 0.045 | 0.126 | 0.843 | 0.847 |
 | E11 | 193 | **0.007** | −0.016 | 0.053 | −0.022 | 0.132 | 0.931 | 0.857 |
+
+**Site-bootstrap check** (`code/python/experiments/bootstrap_ci.py`; paired, on the 119 dev plots both
+configurations score; 2,000 resamples of sites / blocks): change in |bias| from dev v2 to round 1, pooled −0.049
+(90% CI −0.072 to +0.009; 17 groups), CRBU −0.058 (−0.097 to −0.014), UPTA −0.007, **ALMO +0.073 (worse:
+−0.001 → −0.074 on these non-stratum plots)**. Cause: the dryland model predicts 0.145 on ALMO plots with no field
+sage (80% > 0.10) vs 0.17–0.24 on sagey plots: within ALMO it mostly encodes the domain, so c·D subtracts sage GV
+that is not there. The class-map stratum looked better only because it is circular on these training plots.
+Kept, because the model-based estimate is the honest deployment error; the lever is objective 2's per-sample
+discrimination.
+- **E11b / E11c (rejected):** treating D < 0.10 / < 0.20 as absent: pooled bias 0.018 / 0.042, CRBU 0.068 / 0.074,
+  ALMO −0.012 / +0.036; worse overall, ALMO not fixed.
 
 Everything else unchanged. **Locked path (done):** test plots of every year (2023 vegmap, 2025 test sites, 2026
 test blocks) get D from the frozen dryland model on plot-mean spectra + terrain, the way its plot samples are built

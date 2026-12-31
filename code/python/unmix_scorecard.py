@@ -293,6 +293,7 @@ def score_plots(U, wl, a, log: Log, split: str):
         m["herb"] = np.where(~m.dry_stratum & (m.chm < HERB_M), m.gv, np.nan)
         if a.herb_dry == "model":
             D = m.site_number.map(lambda k: Dp.get((year, int(k)), np.nan))
+            D = D.where(D.isna() | (D >= a.dry_min), 0.0)           # below the detection level: absent
             m["herb"] = np.clip(m.herb - c_dry * D, 0, None)
             m.loc[D.isna(), "herb"] = np.nan
         P = m.groupby(["site_number", "domain"]).agg(gv=("gv", "mean"), herb=("herb", "mean"),
@@ -570,7 +571,7 @@ def run(a: argparse.Namespace) -> int:
     R.insert(3, "set", a.sets)
     R.insert(4, "label", a.label)
     f = REF / "unmix_scorecard_log.csv"
-    R.insert(5, "options", f"feat_w={a.feat_w};feat_canopy={a.feat_canopy};lib18={a.lib18};dead={a.dead};herb_dry={a.herb_dry}")
+    R.insert(5, "options", f"feat_w={a.feat_w};feat_canopy={a.feat_canopy};lib18={a.lib18};dead={a.dead};herb_dry={a.herb_dry};dry_min={a.dry_min}")
     if a.out:                                          # parallel sweeps: write here, append to the log after
         R.to_csv(a.out, index=False)
     elif not a.no_log:
@@ -597,6 +598,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Dead canopy = all NPV in canopy pixels, or only the canopy-stratum NPV members.")
     p.add_argument("--herb-dry", choices=["stratum", "model"], default="model",
                    help="Objective 1: drop class-map dryland-stratum pixels, or subtract c * supervised dryland cover.")
+    p.add_argument("--dry-min", type=float, default=0.0,
+                   help="Dryland cover below this is treated as absent in herb = GV - c * D.")
     p.add_argument("--dry-coef", type=Path, default=Path("data/derived/experiments/E11/dryland_gv_coef.csv"))
     p.add_argument("--out", type=Path, help="Write this run's rows here instead of appending to the log.")
     p.add_argument("--label", default="", help="Free text for the log (what changed).")
