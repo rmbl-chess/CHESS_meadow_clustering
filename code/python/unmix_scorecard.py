@@ -122,11 +122,12 @@ class Unmixer:
             A = E.T[self.mask]
             if self.F is not None and (self.feat_canopy or not canopy):
                 A = np.vstack([A, self.F @ np.nan_to_num(E.T)])
-            self.cache[k] = (A, L["class"].to_numpy(), L.subclass.eq("dryland_shrub").to_numpy())
+            self.cache[k] = (A, L["class"].to_numpy(), L.subclass.eq("dryland_shrub").to_numpy(),
+                             L.stratum.eq("canopy").to_numpy())
         return self.cache[k]
 
     def run(self, X: np.ndarray, dom: np.ndarray, chm: np.ndarray, dry: np.ndarray) -> pd.DataFrame:
-        out = np.full((len(X), 6), np.nan)
+        out = np.full((len(X), 7), np.nan)
         Xm = X[:, self.mask]
         nm = Xm.shape[1]
         if self.F is not None:
@@ -134,7 +135,7 @@ class Unmixer:
         for i in range(len(X)):
             if not np.isfinite(Xm[i]).all():
                 continue
-            A, cl, ds = self.members(dom[i], bool(chm[i] >= CANOPY_M), bool(dry[i]))
+            A, cl, ds, cs = self.members(dom[i], bool(chm[i] >= CANOPY_M), bool(dry[i]))
             x = Xm[i, :A.shape[0]]                 # drops the feature rows where the members have none
             w, _ = nnls(A, x)
             r = np.linalg.norm(A[:nm] @ w - x[:nm])
@@ -142,8 +143,8 @@ class Unmixer:
             if t <= 0:
                 continue
             out[i] = [w[(cl == "gv") & ~ds].sum() / t, w[ds].sum() / t, w[cl == "npv"].sum() / t,
-                      w[cl == "soil"].sum() / t, 1 - t, r / np.sqrt(nm)]
-        return pd.DataFrame(out, columns=["gv", "dryland", "npv", "soil", "shade", "rmse"])
+                      w[cl == "soil"].sum() / t, 1 - t, r / np.sqrt(nm), w[(cl == "npv") & cs].sum() / t]
+        return pd.DataFrame(out, columns=["gv", "dryland", "npv", "soil", "shade", "rmse", "npv_canopy"])
 
 
 def chm_at(dom: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -334,6 +335,7 @@ def score_cells(U, wl, a, log: Log, split: str):
 
 
 def score_crowns(U, wl, a, log: Log, split: str):
+    dead = "npv_canopy" if a.dead == "canopy_npv" else "npv"
     cols = [f"rfl1_band_{i + 1}" for i in range(len(wl))]
     d = pd.read_parquet(BM / "dead_crown_pixels_2025.parquet")
     d = d[d.usable_crown & d.split.eq(split) & d.species.ne("POTR")].reset_index(drop=True)
@@ -342,7 +344,7 @@ def score_crowns(U, wl, a, log: Log, split: str):
               np.zeros(len(d), bool))
     d = pd.concat([d[["domain", "site", "crown_fid", "species", "cover"]], F], axis=1)
     cw = d.groupby(["domain", "site", "crown_fid", "species"]).apply(
-        lambda g: np.average(g.npv, weights=g.cover), include_groups=False).rename("dead").reset_index()
+        lambda g: np.average(g[dead], weights=g.cover), include_groups=False).rename("dead").reset_index()
     log.add("3", "crowns_recall_dead_ge03", (cw.dead >= 0.3).mean(), n=len(cw))
     log.add("3", "crowns_mean_dead", cw.dead.mean(), n=len(cw))
     for sp, g in cw.groupby("species"):
@@ -360,9 +362,9 @@ def score_crowns(U, wl, a, log: Log, split: str):
     F = U.run(t[rc].to_numpy(float), t.domain.to_numpy(), chm, np.zeros(len(t), bool))
     t = pd.concat([t[["site_number", "domain"]], F, pd.Series(chm, name="chm")], axis=1)
     t = t[t.chm >= CANOPY_M]
-    lc = t.groupby("site_number").npv.mean()
+    lc = t.groupby("site_number")[dead].mean()
     log.add("3", "live_crowns_mean_dead", lc.mean(), n=len(lc))
-    log.add("3", "live_pixels_share_dead_gt03", (t.npv > 0.3).mean(), n=len(t))
+    log.add("3", "live_pixels_share_dead_gt03", (t[dead] > 0.3).mean(), n=len(t))
     logger.info("crowns (%s): %d dead (conifer, usable), %d live crowns", split, len(cw), len(lc))
 
 
@@ -394,7 +396,8 @@ def score_stable(log: Log, wl, a, split: str):
     logger.info("stable ground (%s): %s", split, S.kind.value_counts().to_dict())
     # known change: 2025 dead crowns (CRBU), most of them live in 2018
     k = S.kind.eq("conifer").to_numpy()
-    mdc = (F18["npv"] - F25["npv"])[k].abs().quantile(0.95)
+    dead = "npv_canopy" if a.dead == "canopy_npv" else "npv"
+    mdc = (F18[dead] - F25[dead])[k].abs().quantile(0.95)
     d25 = pd.read_parquet(BM / "dead_crown_pixels_2025.parquet")
     d25 = d25[(d25.domain == "CRBU") & d25.usable_crown & d25.species.ne("POTR")
               & d25.split.eq("test" if split == "locked" else "dev")]
@@ -406,7 +409,7 @@ def score_stable(log: Log, wl, a, split: str):
     ones = np.full(len(d25), 10.0)
     G25 = U25.run(Y25, np.full(len(d25), "CRBU"), ones, np.zeros(len(d25), bool))
     G18 = U18.run(Y18, np.full(len(d25), "CRBU"), ones, np.zeros(len(d25), bool))
-    d25["dd"] = (G25["npv"] - G18["npv"]).to_numpy()
+    d25["dd"] = (G25[dead] - G18[dead]).to_numpy()
     cw = d25.groupby(["site", "crown_fid"]).apply(lambda q: np.average(q.dd, weights=q.cover),
                                                    include_groups=False)
     log.add("4", "known_change_crowns_dead_increase_gt_mdc", (cw > mdc).mean(), "CRBU", len(cw))
@@ -506,7 +509,7 @@ def run(a: argparse.Namespace) -> int:
     R.insert(3, "set", a.sets)
     R.insert(4, "label", a.label)
     f = REF / "unmix_scorecard_log.csv"
-    R.insert(5, "options", f"feat_w={a.feat_w};feat_canopy={a.feat_canopy};lib18={a.lib18}")
+    R.insert(5, "options", f"feat_w={a.feat_w};feat_canopy={a.feat_canopy};lib18={a.lib18};dead={a.dead}")
     if a.out:                                          # parallel sweeps: write here, append to the log after
         R.to_csv(a.out, index=False)
     elif not a.no_log:
@@ -522,13 +525,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--library", type=Path, default=EM / "endmember_library_2025.csv")
     p.add_argument("--library-2018", type=Path, default=EM / "endmember_library_2018.csv")
     p.add_argument("--sets", choices=["dev", "locked"], default="dev")
-    p.add_argument("--feat-w", type=float, default=0.0,
+    p.add_argument("--feat-w", type=float, default=100.0,
                    help="Weight of the SWIR2 absorption-depth rows (cellulose, clay); 0 = off.")
-    p.add_argument("--no-feat-canopy", dest="feat_canopy", action="store_false",
-                   help="Use the feature rows only below canopy (CHM < 2 m).")
-    p.add_argument("--lib18", choices=["linked", "same"], default="linked",
+    p.add_argument("--feat-canopy", action="store_true",
+                   help="Also use the feature rows in canopy (CHM >= 2 m); off by default (round 1, E05).")
+    p.add_argument("--lib18", choices=["linked", "same"], default="same",
                    help="2018 unmixing library: the linked 2018 library, or the 2025 library (2018 / gain).")
     p.add_argument("--no-log", action="store_true", help="Print only; do not append to the log.")
+    p.add_argument("--dead", choices=["npv", "canopy_npv"], default="canopy_npv",
+                   help="Dead canopy = all NPV in canopy pixels, or only the canopy-stratum NPV members.")
     p.add_argument("--out", type=Path, help="Write this run's rows here instead of appending to the log.")
     p.add_argument("--label", default="", help="Free text for the log (what changed).")
     p.add_argument("--log-level", default="INFO")

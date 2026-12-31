@@ -102,5 +102,27 @@ swinging pixels vs 0.13; shade p95 0.51). Unit-norm unmixing gave identical frac
 shade-normalized fractions NNLS is already scale-invariant, so the swings come from shape changes (illumination
 geometry, moisture), not brightness itself. A sum-to-one constraint was slightly worse (NPV p95 0.182).
 
+### E07 — Dead canopy = canopy-stratum NPV only — ADOPTED (`--dead canopy_npv`, now default)
+
+Diagnosis: in dev live-crown pixels (12,402 px, 198 crowns) NPV was 0.046 general-bundle litter + 0.041 wood /
+wood_crown. Ground litter seen through crown gaps is not dead canopy, so dead canopy is now the share of the
+canopy-stratum NPV members (wood, wood_crown) in pixels with CHM ≥ 2 m. Same definition in the known-change test.
+E07a (the adopted defaults re-run) reproduced E05b exactly: runs are deterministic.
+
+| | live crowns mean dead | live px > 0.3 | dead-crown recall | known change |
+|---|---|---|---|---|
+| E05b | 0.091* | 0.081 | 0.916 | 0.630 |
+| E07b | **0.045** | 0.029 | 0.873 | 0.667 |
+
+**Trade-off, argued:** recall −0.043, still above target (0.85) and minimum (0.75); some dead crowns were
+read through litter members, likely where needles have dropped and the ground shows.
+
+### E08 — Rock guard diagnosis (no method change)
+
+The 18 drone "pure rock" sub-cells (16 CRBU, 8 sites) have median NDVI 0.25 and a positive cellulose depth
+(median CAI 0.012), and predicted NPV tracks CAI (r = 0.86). The AOP spectrum really carries a cellulose-like
+feature there (crustose lichen, plants within the 1 m footprint, or co-registration). Not tuned: 18 pixels, and the
+signal is in the data. Logged as a benchmark limitation for the user.
+
 **State after E05:** 4 dev fails — live_crowns_mean_dead 0.091, stable bare NPV p95 0.163 and soil p95 0.195,
 pure rock 0.64.
