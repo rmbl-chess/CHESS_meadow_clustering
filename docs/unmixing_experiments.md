@@ -215,3 +215,48 @@ each the mean of the 50 nearest pixels. EM sensitivity: the same on 10 random ha
 thresholds to the local set. The published Sousa et al. (2022) EMs still need the paper or file.
 
 **State after E11:** 3 dev fails: stable bare NPV p95 0.163, soil p95 0.195, pure rock 0.64.
+
+## Round 1 summary (closed 2026-12-31)
+
+Dev scorecard: **10 fails → 3** (dev v2 → E11 configuration, now the scorecard defaults). Nothing locked was
+scored; thresholds untouched.
+
+| Objective | dev v2 | round 1 | |
+|---|---|---|---|
+| 1 pooled herb bias / CRBU / cells GV bias | 0.068* / 0.101* / 0.053* | 0.007 / 0.053 / 0.041 | all pass; ALMO non-sage plots worse (E11) |
+| 1 MAE / slope | 0.139 / 0.887 | 0.132 / 0.931 | |
+| 3 live crowns dead / recall | 0.091* / 0.916 | 0.045 / 0.873 | |
+| 4 bare mean Δ NPV / soil | +0.026* / −0.044* | +0.001 / +0.003 | |
+| 4 bare p95 NPV / soil | 0.224* / 0.419* | 0.163* / 0.195* | at ≈ 2× the 1 m floor (E10) |
+| 4 conifer p95 GV / NPV; known change | 0.073 / 0.065; 0.70 | 0.092 / 0.084; 0.67 | pass |
+| 5 SVD misfit / out of range | 0.022 / 8.6% (provisional) | 0.013 / 0.3% (local, E12) | |
+| guard rock | 0.578* | 0.64* | benchmark limitation (E08) |
+
+**Decisions for the user**
+1. Apply the frozen objective-5 thresholds to the local SVD EMs (`svd_local_*`)?
+2. Bare-ground per-pixel MDC: the 0.10 limit sits on the 1 m floor. Keep it as an aspirational fail, or add a
+   coarser-support MDC alongside (no threshold change without you)?
+3. Rock guard: the 18 drone "pure rock" cells carry a real cellulose-like signal; keep, re-label, or drop?
+4. ALMO herbaceous error now tracks the dryland model's per-sample discrimination: worth a round on objective 2?
+5. Milestone: the configuration is a candidate for the first locked run when you call it.
+
+### Draft methods text (adopted pipeline)
+
+> Fractional cover was estimated per 1 m pixel by non-negative least squares on a domain-specific endmember bundle
+> with an implicit zero-reflectance shade term; fractions are reported normalized by the non-shade total. Bands
+> in the 1340–1450 and 1800–1950 nm water absorption windows, beyond 2400 nm, and NEON fill bands were excluded.
+> Below canopy (lidar CHM < 2 m), two linear absorption-depth features, the cellulose absorption index
+> (½(R2031 + R2211) − R2101) and an Al-OH clay depth (½(R2120 + R2270) − R2200), were appended to the spectrum and
+> to each endmember as additional rows with weight 100, so that the fit honours the diagnostic SWIR features of
+> non-photosynthetic vegetation and soil; because both are linear in reflectance, the linear mixing model is
+> preserved. In canopy pixels (CHM ≥ 2 m) wood and dead-crown endmembers were added to the bundle, and dead-canopy
+> cover was defined as the fraction of those canopy members only, so that ground litter visible through crown
+> gaps is not counted as dead canopy. Herbaceous green cover was computed as green vegetation in pixels with CHM
+> < 0.5 m minus 0.54 × the dryland-shrub cover predicted by a separate supervised model; the coefficient is the
+> green fraction the unmixing assigns per unit of dryland-shrub cover, estimated by least squares on 129 drone
+> cells with point-intercept cover (site-bootstrap 90% interval 0.41–0.63). For change, 2018 imagery was divided
+> by a per-band radiometric gain and unmixed with the same 2025 endmember library, so that unchanged surfaces
+> receive the same members in both years. Substrate–vegetation–dark (SVD) endmembers for the spectral mixture
+> residual were taken as the apexes of the largest triangle on the convex hull of the first three principal
+> components of 126,867 random pixels from the three 2025 mosaics (snow excluded), each averaged over the 50
+> nearest pixels, and inverted by unit-sum least squares.

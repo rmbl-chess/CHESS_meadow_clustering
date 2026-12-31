@@ -962,3 +962,5 @@ separates lichen from litter better.
   enough to ship, or ship flagged.
 - **Sum-to-one:** leave fractions unforced, with shade absorbing brightness,
   or force them. Decide after the stage 5 tests.
+
+**Methods round 1 (2026-12-31, autonomous; log: `docs/unmixing_experiments.md`).** Dev fails 10 → 3 with: stable ground excluding snow / water (benchmark rule), the 2025 library for 2018 (÷ gain), SWIR2 cellulose / clay feature rows below canopy, dead canopy = canopy-stratum NPV, herbaceous GV = GV − 0.54 × supervised dryland cover (replaces the circular class-map stratum), local SVD apex EMs. Remaining: bare p95 (≈ 2× a 1 m floor of 0.07–0.10), rock guard (benchmark). Scorecard defaults now encode this configuration. User decisions listed in the round summary.
