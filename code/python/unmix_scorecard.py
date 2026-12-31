@@ -73,13 +73,37 @@ WOODY = {"Amelanchier", "Arctostaphylos", "Dasiphora", "Juniperus", "Mahonia", "
          "Other_Deciduous_Shrub", "Opuntia", "Yucca"}
 CANOPY_M, HERB_M = 2.0, 0.5
 CLASSES = ("gv", "npv", "soil")
+# Linear SWIR2 absorption depths, appended as weighted rows to the NNLS system so the fit has
+# to honour the cellulose (NPV) and Al-OH clay (soil) features. Linear in reflectance, so
+# linear mixing still holds. (shoulder_lo, centre, shoulder_hi) in nm.
+FEATURES = {"cai": (2031, 2101, 2211), "clay": (2120, 2200, 2270)}
+
+
+def feature_matrix(wl: np.ndarray) -> np.ndarray:
+    """(n_features, n_bands) weights: depth = mean(shoulders) - centre."""
+    W = np.zeros((len(FEATURES), len(wl)))
+    for r, (lo, c, hi) in enumerate(FEATURES.values()):
+        W[r, np.argmin(abs(wl - lo))] += 0.5
+        W[r, np.argmin(abs(wl - hi))] += 0.5
+        W[r, np.argmin(abs(wl - c))] -= 1.0
+    return W
+
+
+def snow_water(X: np.ndarray, wl: np.ndarray) -> np.ndarray:
+    """Snow (NDSI > 0.4) or open water (NDWI > 0): not GV / NPV / soil, so not stable ground."""
+    b = {w: int(np.argmin(abs(wl - w))) for w in (560, 860, 1650)}
+    g, n, s = X[:, b[560]], X[:, b[860]], X[:, b[1650]]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return ((g - s) / (g + s) > 0.4) | ((g - n) / (g + n) > 0)
 
 
 # ---------------------------------------------------------------- unmixing
 
 class Unmixer:
-    def __init__(self, lib: pd.DataFrame, wl: np.ndarray):
+    def __init__(self, lib: pd.DataFrame, wl: np.ndarray, feat_w: float = 0.0, feat_canopy: bool = True):
         self.bc = [f"b{i + 1:03d}" for i in range(len(wl))]
+        self.F = feature_matrix(wl) * feat_w if feat_w > 0 else None
+        self.feat_canopy = feat_canopy          # False: feature rows only below canopy (CHM < CANOPY_M)
         lib = lib[lib["class"].isin(CLASSES)].copy()
         lib["stratum"] = lib.get("stratum", pd.Series("", index=lib.index)).fillna("")
         lib.loc[lib.subclass.eq("dryland_shrub"), "stratum"] = "dryland_shrub"
@@ -94,23 +118,31 @@ class Unmixer:
             L = self.lib[self.lib.domain.isin([dom, "all"])]
             use = L.stratum.eq("") | (canopy & L.stratum.eq("canopy")) | (dryland & L.stratum.eq("dryland_shrub"))
             L = L[use]
-            self.cache[k] = (L[self.bc].to_numpy(float).T[self.mask], L["class"].to_numpy(),
-                             L.subclass.eq("dryland_shrub").to_numpy())
+            E = L[self.bc].to_numpy(float)
+            A = E.T[self.mask]
+            if self.F is not None and (self.feat_canopy or not canopy):
+                A = np.vstack([A, self.F @ np.nan_to_num(E.T)])
+            self.cache[k] = (A, L["class"].to_numpy(), L.subclass.eq("dryland_shrub").to_numpy())
         return self.cache[k]
 
     def run(self, X: np.ndarray, dom: np.ndarray, chm: np.ndarray, dry: np.ndarray) -> pd.DataFrame:
         out = np.full((len(X), 6), np.nan)
         Xm = X[:, self.mask]
+        nm = Xm.shape[1]
+        if self.F is not None:
+            Xm = np.hstack([Xm, np.nan_to_num(X) @ self.F.T])
         for i in range(len(X)):
             if not np.isfinite(Xm[i]).all():
                 continue
             A, cl, ds = self.members(dom[i], bool(chm[i] >= CANOPY_M), bool(dry[i]))
-            w, r = nnls(A, Xm[i])
+            x = Xm[i, :A.shape[0]]                 # drops the feature rows where the members have none
+            w, _ = nnls(A, x)
+            r = np.linalg.norm(A[:nm] @ w - x[:nm])
             t = w.sum()
             if t <= 0:
                 continue
             out[i] = [w[(cl == "gv") & ~ds].sum() / t, w[ds].sum() / t, w[cl == "npv"].sum() / t,
-                      w[cl == "soil"].sum() / t, 1 - t, r / np.sqrt(len(Xm[i]))]
+                      w[cl == "soil"].sum() / t, 1 - t, r / np.sqrt(nm)]
         return pd.DataFrame(out, columns=["gv", "dryland", "npv", "soil", "shade", "rmse"])
 
 
@@ -343,11 +375,14 @@ def score_stable(log: Log, wl, a, split: str):
         raise SystemExit(f"gain has {len(g)} bands, expected {nb}")
     X25 = S[[f"s25_{i + 1}" for i in range(nb)]].to_numpy(float, copy=True)
     X18 = S[[f"s18_{i + 1}" for i in range(nb)]].to_numpy(float, copy=True) / g
+    sw = snow_water(X25, wl) | snow_water(X18, wl)
+    logger.info("stable ground: %d of %d pixels snow / water in a year, dropped", sw.sum(), len(S))
+    S, X25, X18 = S[~sw].reset_index(drop=True), X25[~sw], X18[~sw]
     dom = np.full(len(S), "CRBU")
     chm = np.where(S.kind.eq("conifer"), 10.0, 0.0)
     dry = np.zeros(len(S), bool)
-    U25 = Unmixer(pd.read_csv(a.library, low_memory=False), wl)
-    U18 = Unmixer(pd.read_csv(a.library_2018, low_memory=False), wl)
+    U25 = Unmixer(pd.read_csv(a.library, low_memory=False), wl, a.feat_w, a.feat_canopy)
+    U18 = U25 if a.lib18 == "same" else Unmixer(pd.read_csv(a.library_2018, low_memory=False), wl, a.feat_w, a.feat_canopy)
     F25, F18 = U25.run(X25, dom, chm, dry), U18.run(X18, dom, chm, dry)
     for kind in ("bare", "conifer"):
         k = S.kind.eq(kind).to_numpy()
@@ -449,7 +484,7 @@ def run(a: argparse.Namespace) -> int:
         raise SystemExit("locked sets are scored only after scorecard_thresholds.csv is frozen")
     wl = pd.read_csv(EM / "endmember_spectra_2025_wavelengths.csv").wavelength_nm.to_numpy()
     lib = pd.read_csv(a.library, low_memory=False)
-    U = Unmixer(lib, wl)
+    U = Unmixer(lib, wl, a.feat_w, a.feat_canopy)
     log = Log(a)
     split = "test" if a.sets == "locked" else "dev"
     t0 = time.time()
@@ -471,7 +506,11 @@ def run(a: argparse.Namespace) -> int:
     R.insert(3, "set", a.sets)
     R.insert(4, "label", a.label)
     f = REF / "unmix_scorecard_log.csv"
-    R.to_csv(f, mode="a", header=not f.exists(), index=False)
+    R.insert(5, "options", f"feat_w={a.feat_w};feat_canopy={a.feat_canopy};lib18={a.lib18}")
+    if a.out:                                          # parallel sweeps: write here, append to the log after
+        R.to_csv(a.out, index=False)
+    elif not a.no_log:
+        R.to_csv(f, mode="a", header=not f.exists(), index=False)
     pd.set_option("display.width", 200)
     logger.info("scorecard (%s, %.1f min) -> %s\n%s", a.sets, (time.time() - t0) / 60, f,
                 R[["objective", "metric", "domain", "n", "value", "target", "minimum", "pass"]].to_string(index=False))
@@ -483,6 +522,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--library", type=Path, default=EM / "endmember_library_2025.csv")
     p.add_argument("--library-2018", type=Path, default=EM / "endmember_library_2018.csv")
     p.add_argument("--sets", choices=["dev", "locked"], default="dev")
+    p.add_argument("--feat-w", type=float, default=0.0,
+                   help="Weight of the SWIR2 absorption-depth rows (cellulose, clay); 0 = off.")
+    p.add_argument("--no-feat-canopy", dest="feat_canopy", action="store_false",
+                   help="Use the feature rows only below canopy (CHM < 2 m).")
+    p.add_argument("--lib18", choices=["linked", "same"], default="linked",
+                   help="2018 unmixing library: the linked 2018 library, or the 2025 library (2018 / gain).")
+    p.add_argument("--no-log", action="store_true", help="Print only; do not append to the log.")
+    p.add_argument("--out", type=Path, help="Write this run's rows here instead of appending to the log.")
     p.add_argument("--label", default="", help="Free text for the log (what changed).")
     p.add_argument("--log-level", default="INFO")
     return p
