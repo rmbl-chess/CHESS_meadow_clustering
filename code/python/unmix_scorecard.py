@@ -233,19 +233,41 @@ def plot_split(d: pd.DataFrame, year: int) -> pd.Series:
 
 
 def dryland_plot_cover(split: str) -> dict:
-    """Supervised dryland cover per plot, keyed (year, site_number): dev = leave-one-group-out predictions."""
-    if split != "dev":
-        raise SystemExit("--herb-dry model is dev-only so far: locked needs model predictions for the 2023 plots")
+    """Supervised dryland cover per dev plot, keyed (year, site_number): leave-one-group-out predictions."""
     S = pd.read_csv("data/derived/dryland_model/dryland_cv_dev.csv")
     S = S[S.source.isin(["plots25", "plots26"])]
     return {(2000 + int(src[-2:]), int(float(i))): p for src, i, p in zip(S.source, S.id, S.pred)}
+
+
+def load_dryland_model() -> dict:
+    """The frozen dryland model; it was pickled from the script, so Model is looked up on __main__."""
+    import pickle
+
+    import dryland_cover_model as DM
+    setattr(sys.modules["__main__"], "Model", DM.Model)
+    with open(Path("data/derived/dryland_model/dryland_cover_rf.pkl"), "rb") as f:
+        return pickle.load(f)
+
+
+def dryland_plot_predict(m: pd.DataFrame, rc: list[str]) -> dict:
+    """Locked: the frozen dryland model on plot-mean spectra (as its plot samples are built), any year."""
+    import dryland_cover_model as DM
+    P = m.groupby(["site_number", "domain"]).agg(x=("x_utm", "mean"), y_utm=("y_utm", "mean"),
+                                                 **{b: (b, "mean") for b in rc}).reset_index()
+    T = DM.terrain(P)
+    M = load_dryland_model()
+    X = P[rc].to_numpy(float)
+    ok = np.isfinite(X[:, M["model"].mask]).all(1) & T.notna().all(1).to_numpy()
+    pred = np.full(len(P), np.nan)
+    pred[ok] = M["model"].predict(X[ok], T[ok][M["terrain"]])
+    return dict(zip(P.site_number.astype(int), pred))
 
 
 def score_plots(U, wl, a, log: Log, split: str):
     rc = [f"rfl_band_{i + 1}" for i in range(len(wl))]
     allP = []
     if a.herb_dry == "model":                  # round 1, E11: herb = GV - c * D instead of the class-map stratum
-        Dp = dryland_plot_cover(split)
+        Dp = dryland_plot_cover(split) if split == "dev" else {}
         c_dry = pd.read_csv(a.dry_coef).c_dryland.iloc[0]
     for year, f in PLOT_FILES.items():
         d = pd.read_csv(Path("data/raw/ESS-DIVE-Spectra") / f,
@@ -258,6 +280,8 @@ def score_plots(U, wl, a, log: Log, split: str):
         m = d[d.split == split].reset_index(drop=True)
         if m.empty:
             continue
+        if a.herb_dry == "model" and split != "dev":
+            Dp.update({(year, k): v for k, v in dryland_plot_predict(m, rc).items()})
         chm = chm_at(m.domain.to_numpy(), m.x_utm.to_numpy(), m.y_utm.to_numpy())
         if a.herb_dry == "model":
             dry = np.zeros(len(m), bool)
@@ -302,12 +326,10 @@ def score_dryland_model(log: Log, a, split: str):
         S = pd.read_csv(D / "dryland_cv_dev.csv")
     else:
         import argparse as _ap
-        import pickle
 
         import dryland_cover_model as DM
         wl, S, X, mask = DM.load(_ap.Namespace())
-        with open(D / "dryland_cover_rf.pkl", "rb") as f:
-            M = pickle.load(f)
+        M = load_dryland_model()
         t = S.split.eq("test").to_numpy()
         S = S[t].reset_index(drop=True)
         S["pred"] = M["model"].predict(X[t], S[M["terrain"]])

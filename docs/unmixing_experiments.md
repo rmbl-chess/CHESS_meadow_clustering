@@ -150,7 +150,10 @@ GV = 0.92·herb + **0.54**·dryland (site bootstrap 90% interval 0.41–0.63;
 | E07b | 144 | 0.048 | −0.002 | 0.063 | 0.045 | 0.126 | 0.843 | 0.847 |
 | E11 | 193 | **0.007** | −0.016 | 0.053 | −0.022 | 0.132 | 0.931 | 0.857 |
 
-Everything else unchanged. **Open before a milestone:** the locked path needs dryland predictions for the 2023
-vegmap plots (not model samples yet); the scorecard refuses `--herb-dry model` on locked until then.
+Everything else unchanged. **Locked path (done):** test plots of every year (2023 vegmap, 2025 test sites, 2026
+test blocks) get D from the frozen dryland model on plot-mean spectra + terrain, the way its plot samples are built
+(`dryland_plot_predict`). Smoke-tested on dev 2026 plots only. Found and fixed on the way: the pickled model
+could not be loaded outside its script (`Model` on `__main__`), which would also have broken the locked objective-2
+scoring (`load_dryland_model`).
 
 **State after E11:** 3 dev fails: stable bare NPV p95 0.163, soil p95 0.195, pure rock 0.64.
