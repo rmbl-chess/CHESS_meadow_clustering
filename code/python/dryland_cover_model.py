@@ -204,9 +204,32 @@ def load(a):
     return wl, S[ok].reset_index(drop=True), X[ok], mask
 
 
+UNMIX_FEATURES = ["u_gv", "u_npv", "u_soil", "u_shade", "svd_s", "svd_v", "svd_d"]
+
+
+def unmix_features(S: pd.DataFrame, X: np.ndarray, wl: np.ndarray) -> pd.DataFrame:
+    """Round-2 covariates: round-1 unmixing fractions (below-canopy settings, no dryland member) and local SVD
+    fractions of each sample's mean spectrum."""
+    import unmix_scorecard as U
+    A = U.Unmixer(pd.read_csv(U.EM / "endmember_library_2025.csv", low_memory=False), wl, 100.0, False)
+    n = len(X)
+    F = A.run(X, S.domain.to_numpy(), np.zeros(n), np.zeros(n, bool))
+    L = pd.read_csv("data/derived/experiments/E12/svd_local_ems_2025.csv")
+    E = L[L.draw.eq("all")].set_index("em").loc[list("SVD"), [f"b{i + 1:03d}" for i in range(len(wl))]].to_numpy(float)
+    m = band_mask(wl, LIB_RANGE) & np.isfinite(E).all(0)
+    V, _ = U.svd_invert(E, np.nan_to_num(X), m)
+    return pd.DataFrame(dict(u_gv=F.gv, u_npv=F.npv, u_soil=F.soil, u_shade=F.shade,
+                             svd_s=V[:, 0], svd_v=V[:, 1], svd_d=V[:, 2]), index=S.index)
+
+
 def train(a: argparse.Namespace) -> int:
     wl, S, X, mask = load(a)
     tf = ["elev", "slope", "northness", "eastness"] if not a.no_terrain else []
+    if (a.unmix_features or a.tag) and not a.tag.startswith("_r"):
+        raise SystemExit("experimental models need --tag _r<round>... so the frozen model is not overwritten")
+    if a.unmix_features:
+        S = pd.concat([S, unmix_features(S, X, wl)], axis=1)
+        tf = tf + UNMIX_FEATURES
     logger.info("samples (dev / test): %s", S.groupby(["source", "split"]).size().unstack(fill_value=0).to_dict())
     d = S.split.eq("dev").to_numpy()
     Sd, Xd = S[d].reset_index(drop=True), X[d]
@@ -227,7 +250,7 @@ def train(a: argparse.Namespace) -> int:
     imp = pd.Series(final.rf.feature_importances_, index=final.columns).sort_values(ascending=False)
     logger.info("top features: %s", imp.head(10).round(3).to_dict())
     OUT.mkdir(parents=True, exist_ok=True)
-    tag = "" if tf else "_noterrain"
+    tag = ("" if not a.no_terrain else "_noterrain") + a.tag
     with open(OUT / f"dryland_cover_rf{tag}.pkl", "wb") as f:
         pickle.dump(dict(model=final, terrain=tf), f)
     Sd.to_csv(OUT / f"dryland_cv_dev{tag}.csv", index=False)
@@ -261,6 +284,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("cmd", choices=["train", "score"])
     p.add_argument("--n-pc", type=int, default=12)
     p.add_argument("--no-terrain", action="store_true")
+    p.add_argument("--unmix-features", action="store_true", help="Add round-1 unmixing + local SVD fractions.")
+    p.add_argument("--tag", default="", help="Suffix for output files (keeps the frozen model intact).")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--log-level", default="INFO")
     return p

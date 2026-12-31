@@ -277,3 +277,30 @@ scored; thresholds untouched.
 5. **First locked run** approved for the round-1 configuration.
 
 Dev after 1 + 3: 2 fails (bare p95 NPV, soil).
+
+# Round 2 — grass/forb accuracy (started 2026-12-31, after the user's go-ahead)
+
+Same protocol. Nothing that the first locked run depends on is changed until that run is done: experimental
+dryland models are written with a `_r2...` tag (`dryland_cover_model.py --tag`; untagged training of an
+experimental model is refused), and the frozen `dryland_cover_rf.pkl` is checked by md5 (24e9f270...).
+
+### R2-D1 — Where does the objective-1 error come from? (diagnostic, round-1 configuration)
+
+| domain | bias, model D | bias, field D (oracle) | MAE, model D | MAE, oracle |
+|---|---|---|---|---|
+| ALMO | −0.016 | −0.020 | 0.148 | **0.106** |
+| CRBU | +0.053 | +0.055 | 0.114 | 0.107 |
+| UPTA | −0.022 | −0.021 | 0.133 | 0.132 |
+
+- ALMO per-plot error is mostly dryland-estimate error (oracle D cuts MAE by 0.04).
+- CRBU's +0.05 bias is untouched by D. Its error rises with field NPV (Spearman +0.27) and falls with field herb
+  share (−0.41): litter among or under green herbs is still under-detected, part of which may be geometry (field
+  litter cover includes litter beneath the canopy, which the sensor cannot see).
+
+### E14 — Unmixing + SVD fractions as dryland-model covariates — REJECTED
+
+Covariates u_gv, u_npv, u_soil, u_shade (round-1 unmixing of the sample spectrum) and local SVD S/V/D added to the
+RF. Dev leave-one-group-out: per-sample r 0.567 → 0.539, slope 0.33 → 0.32, detection 0.80 → 0.80, false presence
+0.29 → 0.28. Top feature is elevation (0.17): the model mostly learns an elevation / domain prior, which is the
+ALMO false-presence mechanism. With 343 dev samples in 25 groups, within-domain discrimination looks
+data-limited rather than feature-limited.
