@@ -166,53 +166,113 @@ class Log:
 
 # ---------------------------------------------------------------- benchmarks
 
-def plot_truth() -> pd.DataFrame:
+def plot_truth(year: int = 2025) -> pd.DataFrame:
     c = pd.read_csv("data/derived/cover_combined.csv")
-    c = c[c.Year == 2025]
+    c = c[c.Year == year]
     sp = [x for x in c.columns if x.endswith("_cover")]
     name = {x: x[:-6] for x in sp}
     gen = {x: name[x].split("_")[0] for x in sp}
     dry = [x for x in sp if name[x] in DRYLAND or gen[x] in DRYLAND]
     woody = [x for x in sp if (gen[x] in WOODY or name[x] in WOODY) and x not in dry]
-    nonveg = ["NPV_cover", "Bare_cover", "Other_Moss_Lichen_cover"]
+    nonveg = [x for x in ("NPV_cover", "Bare_cover", "Other_Moss_Lichen_cover") if x in sp]
     herb = [x for x in sp if x not in dry + woody + nonveg and gen[x] != "Artemisia"
             or name[x] in ("Artemisia_frigida", "Artemisia_dracunculus", "Artemisia_campestris")]
     tot = c[sp].sum(axis=1)
+    get = lambda k: c[k] / tot if k in c else 0.0  # noqa: E731
     return pd.DataFrame(dict(site_number=c.site_number, herb=c[herb].sum(axis=1) / tot,
                              dryland=c[dry].sum(axis=1) / tot, woody=c[woody].sum(axis=1) / tot,
-                             npv=c["NPV_cover"] / tot, bare=c["Bare_cover"] / tot))
+                             npv=get("NPV_cover"), bare=get("Bare_cover")))
+
+
+PLOT_FILES = {2023: "site_extraction_spectra_2023.csv", 2025: "site_extraction_spectra_2025 (1).csv",
+              2026: "site_extraction_spectra_2026_06_29.csv"}
+
+
+def plot_split(d: pd.DataFrame, year: int) -> pd.Series:
+    """2025: by site (benchmark_site_split); 2023: all locked (B2); 2026: by 500 m block."""
+    if year == 2025:
+        sites = pd.read_csv(REF / "benchmark_site_split.csv")
+        return d.sampling_area.map(dict(zip(sites.sampling_area, sites.split)))
+    if year == 2023:
+        return pd.Series("test", index=d.index)
+    b = pd.read_csv(REF / "benchmark_plots_2026_split.csv")
+    return d.site_number.map(dict(zip(b.site_number, b.split)))
 
 
 def score_plots(U, wl, a, log: Log, split: str):
     rc = [f"rfl_band_{i + 1}" for i in range(len(wl))]
-    d = pd.read_csv(SITE_SPECTRA, usecols=["site_number", "domain", "sampling_area", "site_type", "x_utm", "y_utm",
-                                           "shade"] + rc)
-    sites = pd.read_csv(REF / "benchmark_site_split.csv")
-    area = dict(zip(sites.sampling_area, sites.split))
-    d["split"] = d.sampling_area.map(area)
-    m = d[(d.site_type == "Meadow") & (d.split == split)].reset_index(drop=True)
-    chm = chm_at(m.domain.to_numpy(), m.x_utm.to_numpy(), m.y_utm.to_numpy())
-    dry = dryland_at(m.domain.to_numpy(), m.x_utm.to_numpy(), m.y_utm.to_numpy())
-    F = U.run(m[rc].to_numpy(float), m.domain.to_numpy(), chm, dry)
-    m = pd.concat([m[["site_number", "domain"]], F, pd.Series(dry, name="dry_stratum"),
-                   pd.Series(chm, name="chm")], axis=1)
-    m["herb"] = np.where(~m.dry_stratum & (m.chm < HERB_M), m.gv, np.nan)
-    P = m.groupby(["site_number", "domain"]).agg(gv=("gv", "mean"), herb=("herb", "mean"),
-                                                dryland=("dryland", "mean"), npv=("npv", "mean"),
-                                                soil=("soil", "mean")).reset_index()
-    P = P.merge(plot_truth().rename(columns=lambda c: c if c == "site_number" else "t_" + c), on="site_number")
-    logger.info("plots (%s): %d plots, %d pixels", split, len(P), len(m))
+    allP = []
+    for year, f in PLOT_FILES.items():
+        d = pd.read_csv(Path("data/raw/ESS-DIVE-Spectra") / f,
+                        usecols=["site_number", "domain", "sampling_area", "site_type", "x_utm", "y_utm"] + rc)
+        if year == 2025:
+            d = d[d.site_type == "Meadow"]
+        npx = d.groupby("site_number").size()
+        d = d[d.site_number.isin(npx[npx <= 6].index) | (year == 2025)]   # 1 m2 plots; 2025 footprints kept
+        d["split"] = plot_split(d, year)
+        m = d[d.split == split].reset_index(drop=True)
+        if m.empty:
+            continue
+        chm = chm_at(m.domain.to_numpy(), m.x_utm.to_numpy(), m.y_utm.to_numpy())
+        dry = dryland_at(m.domain.to_numpy(), m.x_utm.to_numpy(), m.y_utm.to_numpy())
+        F = U.run(m[rc].to_numpy(float), m.domain.to_numpy(), chm, dry)
+        m = pd.concat([m[["site_number", "domain"]], F, pd.Series(dry, name="dry_stratum"),
+                       pd.Series(chm, name="chm")], axis=1)
+        m["herb"] = np.where(~m.dry_stratum & (m.chm < HERB_M), m.gv, np.nan)
+        P = m.groupby(["site_number", "domain"]).agg(gv=("gv", "mean"), herb=("herb", "mean"),
+                                                    dryland=("dryland", "mean"), npv=("npv", "mean"),
+                                                    soil=("soil", "mean")).reset_index()
+        P = P.merge(plot_truth(year).rename(columns=lambda c: c if c == "site_number" else "t_" + c),
+                    on="site_number").assign(year=year)
+        logger.info("plots %d (%s): %d plots, %d pixels", year, split, len(P), len(m))
+        H = P[P.t_woody <= 0.10]
+        log.addstats("1", f"plots{year % 100}_herb", stats(H.herb, H.t_herb))
+        hi, none = P[P.t_dryland > 0.20], P[P.t_dryland == 0]        # unmixing dryland: diagnostic only
+        log.add("2", f"unmix_plots{year % 100}_detect_gt20", (hi.dryland > 0.10).mean() if len(hi) else np.nan,
+                n=len(hi))
+        log.add("2", f"unmix_plots{year % 100}_none_gt010", (none.dryland > 0.10).mean() if len(none) else np.nan,
+                n=len(none))
+        allP.append(P)
+    P = pd.concat(allP, ignore_index=True)
     H = P[P.t_woody <= 0.10]
-    log.addstats("1", "plots_herb", stats(H.herb, H.t_herb))
+    log.addstats("1", "plots_herb", stats(H.herb, H.t_herb))                # pooled: thresholds apply here
     for dom, g in H.groupby("domain"):
         log.addstats("1", "plots_herb", stats(g.herb, g.t_herb), dom)
-    hi, none = P[P.t_dryland > 0.20], P[P.t_dryland == 0]
-    log.add("2", "plots_detect_gt20_pred_gt010", (hi.dryland > 0.10).mean() if len(hi) else np.nan, n=len(hi))
-    log.add("2", "plots_none_mean_pred", none.dryland.mean(), n=len(none))
-    log.add("2", "plots_none_share_pred_gt010", (none.dryland > 0.10).mean(), n=len(none))
-    log.add("2", "plots_gt20_bias", (hi.dryland - hi.t_dryland).mean() if len(hi) else np.nan, n=len(hi))
     log.addstats("guard", "plots_npv", stats(P.npv, P.t_npv))
     return P
+
+
+def score_dryland_model(log: Log, a, split: str):
+    """Objective 2: the supervised dryland cover model (dryland_cover_model.py). dev = its
+    leave-one-group-out predictions; locked = the frozen model on the test samples."""
+    D = Path("data/derived/dryland_model")
+    if split == "dev":
+        S = pd.read_csv(D / "dryland_cv_dev.csv")
+    else:
+        import argparse as _ap
+        import pickle
+
+        import dryland_cover_model as DM
+        wl, S, X, mask = DM.load(_ap.Namespace())
+        with open(D / "dryland_cover_rf.pkl", "rb") as f:
+            M = pickle.load(f)
+        t = S.split.eq("test").to_numpy()
+        S = S[t].reset_index(drop=True)
+        S["pred"] = M["model"].predict(X[t], S[M["terrain"]])
+    from scipy.stats import theilslopes
+    s = stats(S.pred, S.y)
+    log.addstats("2", "drymodel_sample", s)
+    pos, none = S[S.y > 0.2], S[S.y == 0]
+    log.add("2", "drymodel_detect_gt20", (pos.pred > 0.10).mean(), n=len(pos))
+    log.add("2", "drymodel_none_gt010", (none.pred > 0.10).mean(), n=len(none))
+    G = S.groupby("group").agg(n=("y", "size"), y=("y", "mean"), p=("pred", "mean"))
+    G = G[G.n >= 4]
+    if len(G) >= 3:
+        log.add("2", "drymodel_group_r", np.corrcoef(G.p, G.y)[0, 1], n=len(G))
+        log.add("2", "drymodel_group_slope", theilslopes(G.p, G.y)[0], n=len(G))
+        log.add("2", "drymodel_group_mae", (G.p - G.y).abs().mean(), n=len(G))
+    for src, g in S.groupby("source"):
+        log.addstats("2", f"drymodel_{src}", stats(g.pred, g.y))
 
 
 def score_cells(U, wl, a, log: Log, split: str):
@@ -297,6 +357,26 @@ def score_stable(log: Log, wl, a, split: str):
             log.add("4", f"stable_{kind}_{c}_mean_delta", dlt.mean(), "CRBU", len(dlt))
             log.add("4", f"stable_{kind}_{c}_p95_abs_delta", dlt.abs().quantile(0.95), "CRBU", len(dlt))
     logger.info("stable ground (%s): %s", split, S.kind.value_counts().to_dict())
+    # known change: 2025 dead crowns (CRBU), most of them live in 2018
+    k = S.kind.eq("conifer").to_numpy()
+    mdc = (F18["npv"] - F25["npv"])[k].abs().quantile(0.95)
+    d25 = pd.read_parquet(BM / "dead_crown_pixels_2025.parquet")
+    d25 = d25[(d25.domain == "CRBU") & d25.usable_crown & d25.species.ne("POTR")
+              & d25.split.eq("test" if split == "locked" else "dev")]
+    d18 = pd.read_parquet(BM / "dead_crown_pixels_2018_CRBU.parquet").set_index("point_id")
+    d25 = d25[d25.point_id.isin(d18.index)].reset_index(drop=True)
+    c1 = [f"rfl1_band_{i + 1}" for i in range(nb)]
+    Y25 = d25[c1].to_numpy(float)
+    Y18 = d18.loc[d25.point_id, c1].to_numpy(float) / g
+    ones = np.full(len(d25), 10.0)
+    G25 = U25.run(Y25, np.full(len(d25), "CRBU"), ones, np.zeros(len(d25), bool))
+    G18 = U18.run(Y18, np.full(len(d25), "CRBU"), ones, np.zeros(len(d25), bool))
+    d25["dd"] = (G25["npv"] - G18["npv"]).to_numpy()
+    cw = d25.groupby(["site", "crown_fid"]).apply(lambda q: np.average(q.dd, weights=q.cover),
+                                                   include_groups=False)
+    log.add("4", "known_change_crowns_dead_increase_gt_mdc", (cw > mdc).mean(), "CRBU", len(cw))
+    log.add("4", "known_change_crowns_no_decrease", (cw >= -mdc).mean(), "CRBU", len(cw))
+    log.add("4", "known_change_mdc_used", mdc, "CRBU", int(k.sum()))
 
 
 def score_svd(log: Log, wl, a, lib: pd.DataFrame):
@@ -351,9 +431,15 @@ def judge(row, T: pd.DataFrame):
     if t.empty or row.value is None or pd.isna(row.value):
         return pd.Series([np.nan, np.nan, ""])
     t = t.iloc[0]
-    v = abs(row.value) if t.direction == "abs_le" else row.value
-    ok = (v <= t.minimum) if t.direction in ("le", "abs_le") else \
-        (t.minimum[0] <= v <= t.minimum[1]) if isinstance(t.minimum, tuple) else (v >= t.minimum)
+    if t.direction == "range":                               # minimum written "lo;hi"
+        lo, hi = (float(v) for v in str(t.minimum).split(";"))
+        ok = lo <= row.value <= hi
+    elif t.direction == "abs_le":
+        ok = abs(row.value) <= float(t.minimum)
+    elif t.direction == "le":
+        ok = row.value <= float(t.minimum)
+    else:
+        ok = row.value >= float(t.minimum)
     return pd.Series([t.target, t.minimum, "pass" if ok else "FAIL"])
 
 
@@ -371,6 +457,7 @@ def run(a: argparse.Namespace) -> int:
     score_cells(U, wl, a, log, "locked" if a.sets == "locked" else "dev")
     score_crowns(U, wl, a, log, split)
     score_stable(log, wl, a, a.sets)
+    score_dryland_model(log, a, split)
     if a.sets == "dev":
         score_svd(log, wl, a, lib)
         score_taskc(U, wl, log)

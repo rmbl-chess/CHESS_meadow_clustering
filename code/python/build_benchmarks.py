@@ -22,7 +22,13 @@ data/small_reference/benchmark_site_split.csv and dead_crowns_2025.csv.
              stable_ground_CRBU.parquet  kind, point_id, x, y, split, s25_*, s18_*
 
   python code/python/build_benchmarks.py crowns
+  crowns18 the B6 pixels in CRBU re-read from the 2018 AOP store (raw; divide by
+           the gain before use): the objective-4 known-change set (most of these
+           trees died after 2018).
+             dead_crown_pixels_2018_CRBU.parquet
+
   python code/python/build_benchmarks.py stable
+  python code/python/build_benchmarks.py crowns18
 """
 
 from __future__ import annotations
@@ -134,6 +140,34 @@ def stable(a: argparse.Namespace) -> int:
     return 0
 
 
+def crowns18(a: argparse.Namespace) -> int:
+    import xarray as xr
+    from extract_year_effect_spectra import NO_DATA_SENTINEL, open_aop_store
+    d = pd.read_parquet(a.out / "dead_crown_pixels_2025.parquet", columns=["domain", "point_id", "x_utm", "y_utm"])
+    d = d[d.domain == "CRBU"].reset_index(drop=True)
+    da = open_aop_store("CRBU", 2018).reflectance.transpose("wavelength", "northing", "easting")
+    E, N = da.easting.values, da.northing.values
+    j, i = np.searchsorted(E, d.x_utm.values), np.searchsorted(-N, -d.y_utm.values)
+    ok = (j < len(E)) & (i < len(N))
+    ok[ok] = (np.abs(E[j[ok]] - d.x_utm[ok]) < 0.01) & (np.abs(N[i[ok]] - d.y_utm[ok]) < 0.01)
+    d, i, j = d[ok].reset_index(drop=True), i[ok], j[ok]
+    nb = da.sizes["wavelength"]
+    out = []
+    for (bi, bj), g in d.groupby([i // 500, j // 500]):
+        k = g.index.to_numpy()
+        Xb = np.asarray(da.isel(northing=xr.DataArray(i[k], dims="p"), easting=xr.DataArray(j[k], dims="p")).values,
+                        np.float32).T
+        Xb[Xb <= NO_DATA_SENTINEL] = np.nan
+        out.append(pd.concat([g[["point_id"]].reset_index(drop=True),
+                              pd.DataFrame(Xb, columns=[f"rfl1_band_{b + 1}" for b in range(nb)])], axis=1))
+        logger.info("  block %s: %d pixels", (bi, bj), len(g))
+    R = pd.concat(out, ignore_index=True)
+    f = a.out / "dead_crown_pixels_2018_CRBU.parquet"
+    R.to_parquet(f, index=False)
+    logger.info("Wrote %s: %d CRBU crown pixels re-read in 2018 (of %d)", f, len(R), int(ok.size))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--year", type=int, default=2025)
@@ -146,6 +180,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--crown-table", type=Path, default=Path("data/small_reference/dead_crowns_2025.csv"))
     c.add_argument("--min-cover", type=float, default=0.5)
     c.add_argument("--skip-extract", action="store_true")
+    sp.add_parser("crowns18")
     st = sp.add_parser("stable")
     st.add_argument("--homog-max", type=float, default=2.0, help="sa3_mean (deg) for a homogeneous 3x3.")
     return p
@@ -155,7 +190,7 @@ def main() -> int:
     a = build_parser().parse_args()
     logging.basicConfig(level=a.log_level, format="%(asctime)s  %(levelname)-7s  %(message)s",
                         datefmt="%H:%M:%S")
-    return {"crowns": crowns, "stable": stable}[a.cmd](a)
+    return {"crowns": crowns, "stable": stable, "crowns18": crowns18}[a.cmd](a)
 
 
 if __name__ == "__main__":
