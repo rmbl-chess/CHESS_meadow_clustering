@@ -260,3 +260,20 @@ scored; thresholds untouched.
 > residual were taken as the apexes of the largest triangle on the convex hull of the first three principal
 > components of 126,867 random pixels from the three 2025 mosaics (snow excluded), each averaged over the 50
 > nearest pixels, and inverted by unit-sum least squares.
+
+## User decisions on round 1 (2026-12-31) and follow-ups
+
+1. **Objective-5 thresholds revised** (user): the provisional-EM rows are replaced by the local-EM metrics —
+   misfit median ≤ 0.03 (target 0.02), share misfit < 0.03 ≥ 0.80 (target 0.90), share outside [−0.05, 1.05] ≤ 0.10
+   (target 0.05), EM sensitivity min r ≥ 0.98 (target 0.99). Dev: 0.013 / 0.87 / 0.003 / 0.999, all pass (share
+   below its target). The provisional metrics stay logged as diagnostics. Objective 5 has no locked set.
+2. **3 × 3 m block change** (user): see "Stable-ground support" below.
+3. **Lichen-covered rock** (user): Task C "pure rock" cells whose AOP spectrum has CAI above the midpoint
+   between the rock members' maximum (0.0021) and the lichen_rock members' minimum (0.0144), i.e. CAI > 0.0083,
+   are re-labelled lichen-covered rock (`data/small_reference/taskc_lichen_covered_rock.csv`, 9 of 18; their drone
+   lichen share is 0.125–0.19 vs mostly 0–0.06). Rule is spectral, not from the unmixing. Pure rock guard: 0.88
+   on the remaining 9 (pass); lichen-covered rock reads 0.40 soil (diagnostic, no threshold).
+4. **Grass/forb accuracy round** — next, after the locked run.
+5. **First locked run** approved for the round-1 configuration.
+
+Dev after 1 + 3: 2 fails (bare p95 NPV, soil).

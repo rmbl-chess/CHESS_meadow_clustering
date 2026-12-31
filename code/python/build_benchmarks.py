@@ -168,6 +168,40 @@ def crowns18(a: argparse.Namespace) -> int:
     return 0
 
 
+def stable9(a: argparse.Namespace) -> int:
+    """The 9 raw 1 m pixels (3 x 3) around every stable-ground point, one year per call, so change can be
+    scored per pixel (centre) and per 3 x 3 m block (mean of the 9 unmixed fractions)."""
+    import xarray as xr
+    from extract_year_effect_spectra import NO_DATA_SENTINEL, open_aop_store
+    S = pd.read_parquet(a.out / "stable_ground_CRBU.parquet", columns=["kind", "point_id", "x_utm", "y_utm", "split"])
+    da = open_aop_store("CRBU", a.stable_year).reflectance.transpose("wavelength", "northing", "easting")
+    E, N = da.easting.values, da.northing.values
+    j = np.abs(E[None, :] - S.x_utm.values[:, None]).argmin(1)
+    i = np.abs(N[None, :] - S.y_utm.values[:, None]).argmin(1)
+    ok = (np.abs(E[j] - S.x_utm) < 0.6) & (np.abs(N[i] - S.y_utm) < 0.6)
+    nb = da.sizes["wavelength"]
+    out = []
+    for n_blk, ((bi, bj), g) in enumerate(S[ok].groupby([i[ok] // 500, j[ok] // 500])):
+        if n_blk % a.shards != a.shard:
+            continue
+        k = g.index.to_numpy()
+        di, dj = np.repeat([-1, 0, 1], 3), np.tile([-1, 0, 1], 3)
+        ii, jj = (i[k][:, None] + di[None]).ravel(), (j[k][:, None] + dj[None]).ravel()
+        X = np.asarray(da.isel(northing=xr.DataArray(ii, dims="p"), easting=xr.DataArray(jj, dims="p")).values,
+                       np.float32).T
+        X[X <= NO_DATA_SENTINEL] = np.nan
+        out.append(pd.concat([pd.DataFrame(dict(point_id=np.repeat(g.point_id.values, 9),
+                                                pix=np.tile(np.arange(9), len(k)))),
+                              pd.DataFrame(X, columns=[f"b{b + 1}" for b in range(nb)])], axis=1))
+        logger.info("%d block %s: %d points", a.stable_year, (bi, bj), len(k))
+    R = pd.concat(out, ignore_index=True)
+    f = a.out / f"stable_ground_CRBU_3x3_{a.stable_year}" / f"part{a.shard}.parquet"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    R.to_parquet(f, index=False)
+    logger.info("Wrote %s: %d points x 9 pixels (pix 4 = centre)", f, R.point_id.nunique())
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--year", type=int, default=2025)
@@ -183,6 +217,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_parser("crowns18")
     st = sp.add_parser("stable")
     st.add_argument("--homog-max", type=float, default=2.0, help="sa3_mean (deg) for a homogeneous 3x3.")
+    s9 = sp.add_parser("stable9")
+    s9.add_argument("--stable-year", type=int, choices=[2018, 2025], required=True)
+    s9.add_argument("--shard", type=int, default=0)
+    s9.add_argument("--shards", type=int, default=1)
     return p
 
 
@@ -190,7 +228,7 @@ def main() -> int:
     a = build_parser().parse_args()
     logging.basicConfig(level=a.log_level, format="%(asctime)s  %(levelname)-7s  %(message)s",
                         datefmt="%H:%M:%S")
-    return {"crowns": crowns, "stable": stable, "crowns18": crowns18}[a.cmd](a)
+    return {"crowns": crowns, "stable": stable, "crowns18": crowns18, "stable9": stable9}[a.cmd](a)
 
 
 if __name__ == "__main__":

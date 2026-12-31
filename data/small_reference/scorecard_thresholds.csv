@@ -23,9 +23,11 @@ objective,metric,domain,target,minimum,direction,frozen,note
 4,stable_conifer_npv_mean_delta,CRBU,0.01,0.02,abs_le,True,
 4,stable_conifer_gv_p95_abs_delta,CRBU,0.07,0.10,le,True,
 4,stable_conifer_npv_p95_abs_delta,CRBU,0.07,0.10,le,True,
-4,known_change_crowns_dead_increase_gt_mdc,CRBU,0.8,0.6,ge,True,"2025 dead crowns (most live in 2018): dead share rose by more than the conifer p95 |delta|"
-5,svd_provisional_misfit_median,all,0.02,0.03,le,True,provisional EMs until the published / local sets exist
-5,svd_provisional_share_out_of_range,all,0.05,0.10,le,True,
+4,known_change_crowns_dead_increase_gt_mdc,CRBU,0.8,0.6,ge,True,2025 dead crowns (most live in 2018): dead share rose by more than the conifer p95 |delta|
+5,svd_local_misfit_median,all,0.02,0.03,le,True,"local SVD apex EMs (round 1 E12); revised by user 2026-12-31, replacing the provisional-EM rows"
+5,svd_local_share_misfit_lt003,all,0.90,0.80,ge,True,paper benchmark ~0.90 of unmasked pixels < 0.03
+5,svd_local_share_out_of_range,all,0.05,0.10,le,True,"any fraction outside [-0.05, 1.05]"
+5,svd_local_em_sensitivity_min_r,all,0.99,0.98,ge,True,min fraction r over 10 half-sample EM sets (Small & Sousa 2024)
 guard,taskc_npv_bias,all,0.09,0.15,abs_le,True,secondary: must not regress > 0.03 from +0.12
 guard,pure_npv_own_class_share,all,0.8,0.7,ge,True,
 guard,pure_soil_own_class_share,all,0.8,0.7,ge,True,

@@ -506,6 +506,8 @@ def score_taskc(U, wl, log: Log):
     c = c.assign(t_npv=(c.drone_litter + c.drone_wood) / sl, t_soil=(c.drone_soil + c.drone_rock + c.drone_lichen) / sl,
                  soil_s=c.drone_soil / sl, rock_s=c.drone_rock / sl)
     c = c.merge(sp[["key"] + cols], left_on="sub_id", right_on="key").reset_index(drop=True)
+    W = feature_matrix(wl)[0]
+    cai = np.nan_to_num(c[cols].to_numpy(float)) @ W
     chm = chm_at(c.domain.to_numpy(), c.x.to_numpy(), c.y.to_numpy())
     dry = dryland_at(c.domain.to_numpy(), c.x.to_numpy(), c.y.to_numpy())
     F = U.run(c[cols].to_numpy(float), c.domain.to_numpy(), chm, dry)
@@ -513,7 +515,17 @@ def score_taskc(U, wl, log: Log):
     s = c[~c.stratum.str.startswith("cand")]
     log.addstats("guard", "taskc_npv", stats(s.npv, s.t_npv))
     pure = np.select([c.t_npv >= 0.8, c.soil_s >= 0.8, c.rock_s >= 0.8], ["npv", "soil", "rock"], "")
-    for k, col in (("npv", "npv"), ("soil", "soil"), ("rock", "soil")):
+    # Rock cells whose AOP spectrum carries a cellulose feature are lichen-covered rock (user decision
+    # 2026-12-31): CAI above the midpoint between the rock members' maximum and the lichen_rock members' minimum.
+    bc = [f"b{i + 1:03d}" for i in range(len(wl))]
+    L = U.lib
+    cai_cut = (np.nanmax(np.nan_to_num(L[L.subclass.eq("rock")][bc].to_numpy(float)) @ W)
+               + np.nanmin(np.nan_to_num(L[L.subclass.eq("lichen_rock")][bc].to_numpy(float)) @ W)) / 2
+    pure = np.where((pure == "rock") & (cai > cai_cut), "lichen_rock", pure)
+    log.add("guard", "taskc_rock_cai_cut", cai_cut)
+    c[pure == "lichen_rock"][["sub_id", "domain", "site"]].assign(cai=cai[pure == "lichen_rock"]).to_csv(
+        REF / "taskc_lichen_covered_rock.csv", index=False)
+    for k, col in (("npv", "npv"), ("soil", "soil"), ("rock", "soil"), ("lichen_rock", "soil")):
         m = pure == k
         log.add("guard", f"pure_{k}_own_class_share", c[col][m].mean(), n=int(m.sum()))
 
