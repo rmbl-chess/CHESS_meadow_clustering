@@ -436,6 +436,7 @@ def score_stable(log: Log, wl, a, split: str):
             log.add("4", f"stable_{kind}_{c}_mean_delta", dlt.mean(), "CRBU", len(dlt))
             log.add("4", f"stable_{kind}_{c}_p95_abs_delta", dlt.abs().quantile(0.95), "CRBU", len(dlt))
     logger.info("stable ground (%s): %s", split, S.kind.value_counts().to_dict())
+    score_stable_support(log, wl, a, S, g, U25, U18)
     # known change: 2025 dead crowns (CRBU), most of them live in 2018
     k = S.kind.eq("conifer").to_numpy()
     dead = "npv_canopy" if a.dead == "canopy_npv" else "npv"
@@ -465,6 +466,60 @@ def svd_invert(E: np.ndarray, X: np.ndarray, mask: np.ndarray, w: float = 10.0) 
     B = np.hstack([X[:, mask], np.full((len(X), 1), w)])
     F = np.linalg.lstsq(A, B.T, rcond=None)[0].T
     return F, np.sqrt(((X[:, mask] - F @ E[:, mask]) ** 2).mean(1))
+
+
+def score_stable_support(log: Log, wl, a, S: pd.DataFrame, g: np.ndarray, U25, U18):
+    """Change at explicit supports from the 9 raw 1 m pixels per stable point (build_benchmarks stable9):
+    1 m = the centre pixel; 3x3 = mean of the nine unmixed 1 m fractions (user request 2026-12-31). The legacy
+    metrics above mix supports (bare: unmixed 3 x 3 mean spectra; conifer: single pixels)."""
+    fs = {y: sorted((BM / f"stable_ground_CRBU_3x3_{y}").glob("part*.parquet")) for y in (2018, 2025)}
+    if not fs[2018] or not fs[2025]:
+        logger.info("no 3x3 stable-ground extraction; support metrics skipped")
+        return
+    nb = len(wl)
+    bc = [f"b{i + 1}" for i in range(nb)]
+    P = {y: pd.concat([pd.read_parquet(f) for f in fs[y]]).set_index(["point_id", "pix"]) for y in fs}
+    ids = [p for p in S.point_id if (p, 4) in P[2025].index and (p, 4) in P[2018].index]
+    idx = pd.MultiIndex.from_product([ids, range(9)], names=["point_id", "pix"])
+    X25 = P[2025].reindex(idx)[bc].to_numpy(float)
+    X18 = P[2018].reindex(idx)[bc].to_numpy(float) / g
+    kind = S.set_index("point_id").loc[ids, "kind"].to_numpy().repeat(9)
+    n = len(X25)
+    chm = np.where(kind == "conifer", 10.0, 0.0)
+    F25 = U25.run(X25, np.full(n, "CRBU"), chm, np.zeros(n, bool))
+    F18 = U18.run(X18, np.full(n, "CRBU"), chm, np.zeros(n, bool))
+    dead = "npv_canopy" if a.dead == "canopy_npv" else "npv"
+    D = (F18[["gv", "npv", "soil", dead]] - F25[["gv", "npv", "soil", dead]]).assign(
+        point_id=np.repeat(ids, 9), pix=np.tile(np.arange(9), len(ids)), kind=kind)
+    D = D.loc[:, ~D.columns.duplicated()]
+    for k in ("bare", "conifer"):
+        q = D[D.kind == k]
+        for c in ("gv", "npv", "soil"):
+            one = q[q.pix == 4][c].dropna()
+            blk = q.groupby("point_id")[c].mean().dropna()
+            log.add("4", f"stable_{k}_{c}_p95_abs_delta_1m", one.abs().quantile(0.95), "CRBU", len(one))
+            log.add("4", f"stable_{k}_{c}_p95_abs_delta_3x3", blk.abs().quantile(0.95), "CRBU", len(blk))
+            log.add("4", f"stable_{k}_{c}_mean_delta_3x3", blk.mean(), "CRBU", len(blk))
+    # SMR residual: cross-year residual difference vs the within-year difference to the adjacent pixel
+    f = Path("data/derived/experiments/E12/svd_local_ems_2025.csv")
+    if f.exists():
+        L = pd.read_csv(f)
+        E = L[L.draw.eq("all")].set_index("em").loc[list("SVD"), [f"b{i + 1:03d}" for i in range(nb)]].to_numpy(float)
+        m = band_mask(wl, LIB_RANGE) & np.isfinite(E).all(0)
+
+        def resid(X):
+            F, _ = svd_invert(E, np.nan_to_num(X), m)
+            return X[:, m] - F @ E[:, m]
+        bare = kind[::9] == "bare"
+        c25, c18 = X25[4::9][bare], X18[4::9][bare]
+        e25 = X25[5::9][bare]                                   # the pixel east of the centre, same flight
+        ok = np.isfinite(c25[:, m]).all(1) & np.isfinite(c18[:, m]).all(1) & np.isfinite(e25[:, m]).all(1)
+        r25 = resid(c25[ok])
+        ry = np.linalg.norm(resid(c18[ok]) - r25, axis=1)
+        rn = np.linalg.norm(resid(e25[ok]) - r25, axis=1)
+        log.add("5", "svd_residual_bare_crossyear_le_neighbour_share", (ry <= rn).mean(), "CRBU", int(ok.sum()))
+        log.add("5", "svd_residual_bare_crossyear_over_neighbour_median", np.median(ry) / np.median(rn), "CRBU",
+                int(ok.sum()))
 
 
 def score_svd(log: Log, wl, a, lib: pd.DataFrame):

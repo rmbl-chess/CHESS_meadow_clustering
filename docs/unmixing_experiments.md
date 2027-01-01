@@ -278,6 +278,33 @@ scored; thresholds untouched.
 
 Dev after 1 + 3: 2 fails (bare p95 NPV, soil).
 
+### Stable-ground support: 1 m vs 3 × 3 m block change (decision 2)
+
+`build_benchmarks.py stable9` extracts the nine raw 1 m pixels around every stable point, both years (2,093
+points; 8 shards, ~2 h). `unmix_scorecard.score_stable_support` unmixes each pixel and logs 1 m (centre pixel)
+and 3 × 3 (mean of the nine unmixed fractions) change as diagnostics. The frozen thresholds stay on the legacy
+metrics. Check: the conifer 1 m rows reproduce the legacy single-pixel metrics exactly.
+
+| dev p95 \|Δ\| | bare GV | bare NPV | bare soil | conifer GV | conifer NPV | conifer soil |
+|---|---|---|---|---|---|---|
+| 1 m (centre pixel) | 0.113 | 0.167 | 0.199 | 0.092 | 0.084 | 0.049 |
+| 3 × 3 m (mean of unmixed pixels) | 0.096 | 0.141 | 0.179 | 0.090 | 0.080 | 0.037 |
+| legacy (bare: unmixed 3 × 3 mean spectrum) | 0.077 | 0.163 | 0.195 | 0.092 | 0.084 | 0.049 |
+
+Mean 3 × 3 deltas are small (bare |mean| ≤ 0.005; conifer GV −0.015, NPV +0.012).
+
+- **3 × 3 support helps little:** bare NPV / soil p95 fall by about 0.02, and both stay above 0.07.
+- **No georegistration offset (dev, L2-normalized spectra, 2018 / gain):** the 2018 centre pixel best matches the
+  2025 centre in 11% (bare) and 10% (conifer) of points, about the 1/9 expected by chance. The best-match
+  offsets scatter in every direction, and the centre has the lowest median distance (bare 0.028; neighbours
+  0.031–0.035).
+- **The year difference swamps spatial texture:** the cross-year distance is 2.3× the within-2025
+  adjacent-pixel distance (0.028 vs 0.012). The SMR residual shows the same, at a cross-year to neighbour median
+  of 2.96, with only 16% of bare points at or below their neighbour difference.
+- **Verdict on "more broadly":** a coarser support is not a georegistration fix, because there is no
+  misregistration to fix. Report 3 × 3 change as a companion product, with a bare MDC of about 0.14 (NPV) and
+  0.18 (soil) against 0.17 / 0.20 at 1 m. Do not move the thresholds or the default support.
+
 # Round 2 — grass/forb accuracy (started 2026-12-31, after the user's go-ahead)
 
 Same protocol. Nothing that the first locked run depends on is changed until that run is done: experimental
