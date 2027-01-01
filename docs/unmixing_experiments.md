@@ -305,6 +305,37 @@ Mean 3 × 3 deltas are small (bare |mean| ≤ 0.005; conifer GV −0.015, NPV +0
   misregistration to fix. Report 3 × 3 change as a companion product, with a bare MDC of about 0.14 (NPV) and
   0.18 (soil) against 0.17 / 0.20 at 1 m. Do not move the thresholds or the default support.
 
+### First locked run (decision 5; round-1 configuration, commit 6206b7a)
+
+`unmix_scorecard.py --sets locked`; frozen dryland pkl md5 checked. The locked set fails 6 of 26 thresholded
+metrics, against 2 on dev. Objective 5 has no locked set.
+
+| metric | dev | locked | target / min | locked |
+|---|---|---|---|---|
+| plots herb bias (pooled) | +0.007 (193) | −0.053 (332) | 0.03 / 0.05 | FAIL |
+| plots herb MAE (pooled) | 0.132 | 0.163 | 0.12 / 0.14 | FAIL |
+| plots herb slope (pooled) | 0.93 | 0.75 | 0.9 / 0.8–1.2 | FAIL |
+| plots herb bias, CRBU | +0.053 (70) | −0.070 (255) | 0.05 / 0.08 | pass |
+| cells GV bias / r | +0.041 / 0.81 (64) | +0.025 / 0.90 (24) | | pass |
+| dead crowns recall ≥ 0.3 | 0.87 (71) | 0.83 (78) | 0.85 / 0.75 | pass |
+| live crowns mean dead / pixel share > 0.3 | 0.045 / 0.029 | 0.022 / 0.008 | | pass |
+| stable bare NPV / soil p95 | 0.163 / 0.195 | 0.156 / 0.194 | 0.07 / 0.10 | FAIL (both) |
+| stable conifer GV / NPV p95 | 0.092 / 0.084 | 0.092 / 0.079 | 0.07 / 0.10 | pass |
+| known change: dead increase > MDC | 0.67 (27) | 0.375 (24) | 0.8 / 0.6 | FAIL |
+| dryland model sample r / group r / slope / MAE | 0.57 / 0.84 / 0.76 / 0.042 | 0.55 / 0.86 / 0.82 / 0.045 | | pass |
+
+- **Herbaceous GV (objective 1):** the pooled fail comes from the 2023 vegmap plots (B2: 181 CRBU 1 m² plots,
+  locked-only by design, so dev has none). They are scored against 2025 imagery, two seasons after the field
+  survey, and read low (bias −0.120, MAE 0.190, r 0.54). The 2025 and 2026 plots hold up: locked bias
+  +0.051 / −0.085 and MAE 0.124 / 0.158 against dev +0.036 / −0.068 and 0.134 / 0.125. Without B2 the locked herb
+  pool would be about +0.027 bias (151 plots, computed from the logged per-source rows).
+- **Bare-ground p95:** the same as dev; this is the known 1 m floor (E10, E13, support check above).
+- **Known change (dead crowns, CRBU):** the largest dev–locked gap. It is 0.29 at n = 24–27, about 2.2 SE, and
+  `no_decrease` is 0.42 against 0.70 on dev. Not diagnosed on the locked set (protocol); candidates for the next
+  dev round are 2018 grey-phase mortality and crown-edge pixels.
+- Dead-crown detection, live-crown false positives, drone cells and the dryland model all generalize, with
+  locked values at or better than dev.
+
 # Round 2 — grass/forb accuracy (started 2026-12-31, after the user's go-ahead)
 
 Same protocol. Nothing that the first locked run depends on is changed until that run is done: experimental
